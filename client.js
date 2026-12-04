@@ -33,6 +33,28 @@ window.__ModuleLoader__.load({
       return 'left';
     }
 
+    function ensureStyles() {
+      var id = 'dsh-ai-browser-styles';
+      if (typeof document === 'undefined' || document.getElementById(id)) return;
+      var style = document.createElement('style');
+      style.id = id;
+      style.textContent = [
+        '.dsh-ab-tb{display:flex;align-items:center;gap:6px;padding:6px 8px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));flex-wrap:wrap;flex-shrink:0}',
+        '.dsh-ab-btn{appearance:none;border:0 !important;outline:none;margin:0;padding:4px 9px;border-radius:6px;background:rgba(255,255,255,.08);color:var(--dsw-alias-label-secondary,rgba(255,255,255,.78));cursor:pointer;font:inherit;font-size:12px;line-height:1.25;transition:background .15s,color .15s}',
+        '.dsh-ab-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.16));color:var(--dsw-alias-label-primary,#fff)}',
+        '.dsh-ab-btn.active{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.24));color:var(--dsw-alias-label-primary,#fff);font-weight:600}',
+        '.dsh-ab-btn.takeover{background:rgba(245,158,11,.34);color:#fff;font-weight:600}',
+        '.dsh-ab-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:8px;background:rgba(0,0,0,.16);border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.1))}',
+        '.dsh-ab-seg .dsh-ab-btn{background:transparent;padding:3px 9px;border-radius:6px}',
+        '.dsh-ab-seg .dsh-ab-btn:hover{background:rgba(255,255,255,.1)}',
+        '.dsh-ab-seg .dsh-ab-btn.active{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.22));color:var(--dsw-alias-label-primary,#fff);font-weight:600}',
+        '.dsh-ab-url{width:100%;padding:4px 9px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14)) !important;background:rgba(0,0,0,.14);color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:12px;outline:none}',
+        '.dsh-ab-url:focus{border-color:rgba(255,255,255,.35) !important;background:rgba(0,0,0,.22)}',
+        '.dsh-ab-pill{font-size:11px;padding:3px 8px;border-radius:99px;background:rgba(255,255,255,.1);color:var(--dsw-alias-label-secondary,rgba(255,255,255,.8));white-space:nowrap}'
+      ].join('');
+      document.head.appendChild(style);
+    }
+
     function BrowserIcon(size) {
       var s = typeof size === 'number' ? size : 15;
       return h('svg', {
@@ -283,57 +305,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      var btnStyle = {
-        padding: '4px 9px',
-        borderRadius: '6px',
-        border: '1px solid rgba(255,255,255,.22)',
-        background: 'rgba(255,255,255,.06)',
-        color: 'inherit',
-        cursor: 'pointer',
-        fontSize: '12px',
-        lineHeight: '1.2',
-        opacity: 0.9
-      };
-
-      var segGroupStyle = {
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: '2px',
-        padding: '2px',
-        borderRadius: '8px',
-        background: 'rgba(128,128,128,.16)',
-        border: '1px solid rgba(255,255,255,.14)'
-      };
-
-      var segBtnStyle = {
-        padding: '3px 8px',
-        borderRadius: '6px',
-        border: '1px solid transparent',
-        background: 'transparent',
-        color: 'inherit',
-        cursor: 'pointer',
-        fontSize: '12px',
-        lineHeight: '1.2',
-        opacity: 0.7
-      };
-
-      var segActiveStyle = Object.assign({}, segBtnStyle, {
-        background: '#417c5b',
-        borderColor: '#59a379',
-        color: '#ffffff',
-        fontWeight: 600,
-        opacity: 1,
-        boxShadow: '0 1px 4px rgba(0,0,0,.25)'
-      });
-
-      var takeoverActiveStyle = Object.assign({}, btnStyle, {
-        background: '#d97706',
-        borderColor: '#f59e0b',
-        color: '#ffffff',
-        fontWeight: 600,
-        opacity: 1,
-        boxShadow: '0 1px 4px rgba(0,0,0,.25)'
-      });
+      useEffect(function () { ensureStyles(); }, []);
 
       var statusText = !st.connected
         ? '连接中…'
@@ -358,63 +330,35 @@ window.__ModuleLoader__.load({
         }
       },
         // Top toolbar
-        h('div', {
-          style: {
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            padding: '6px 8px',
-            borderBottom: '1px solid var(--border, rgba(128,128,128,.2))',
-            flexWrap: 'wrap',
-            flexShrink: 0
-          }
-        },
-          h('button', { type: 'button', style: btnStyle, title: '后退', onClick: function () { send({ type: 'nav', action: 'back' }); } }, '←'),
-          h('button', { type: 'button', style: btnStyle, title: '前进', onClick: function () { send({ type: 'nav', action: 'forward' }); } }, '→'),
-          h('button', { type: 'button', style: btnStyle, title: '刷新', onClick: function () { send({ type: 'nav', action: 'reload' }); } }, '↻'),
+        h('div', { className: 'dsh-ab-tb' },
+          h('button', { type: 'button', className: 'dsh-ab-btn', title: '后退', onClick: function () { send({ type: 'nav', action: 'back' }); } }, '←'),
+          h('button', { type: 'button', className: 'dsh-ab-btn', title: '前进', onClick: function () { send({ type: 'nav', action: 'forward' }); } }, '→'),
+          h('button', { type: 'button', className: 'dsh-ab-btn', title: '刷新', onClick: function () { send({ type: 'nav', action: 'reload' }); } }, '↻'),
           h('form', {
             onSubmit: onGotoSubmit,
             style: { flex: '1 1 160px', display: 'flex', minWidth: '120px' }
           },
             h('input', {
               type: 'text',
+              className: 'dsh-ab-url',
               value: urlInput,
               placeholder: '输入网址回车打开…',
               onFocus: function () { urlEditingRef.current = true; },
               onBlur: function () { urlEditingRef.current = false; },
-              onChange: function (e) { setUrlInput(e.target.value); },
-              style: {
-                width: '100%',
-                padding: '4px 8px',
-                borderRadius: '6px',
-                border: '1px solid var(--border, rgba(128,128,128,.3))',
-                background: 'var(--bg-subtle, rgba(128,128,128,.08))',
-                color: 'inherit',
-                fontSize: '12px',
-                outline: 'none'
-              }
+              onChange: function (e) { setUrlInput(e.target.value); }
             })
           ),
-          h('div', { style: segGroupStyle },
-            h('button', { type: 'button', style: st.viewportMode === 'follow' ? segActiveStyle : segBtnStyle, onClick: function () { setMode('follow'); } }, '跟随'),
-            h('button', { type: 'button', style: st.viewportMode === 'desktop' ? segActiveStyle : segBtnStyle, onClick: function () { setMode('desktop'); } }, '桌面'),
-            h('button', { type: 'button', style: st.viewportMode === 'mobile' ? segActiveStyle : segBtnStyle, onClick: function () { setMode('mobile'); } }, '手机')
+          h('div', { className: 'dsh-ab-seg' },
+            h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'follow' ? ' active' : ''), onClick: function () { setMode('follow'); } }, '跟随'),
+            h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'desktop' ? ' active' : ''), onClick: function () { setMode('desktop'); } }, '桌面'),
+            h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'mobile' ? ' active' : ''), onClick: function () { setMode('mobile'); } }, '手机')
           ),
           h('button', {
             type: 'button',
-            style: st.humanTakeover ? takeoverActiveStyle : btnStyle,
+            className: 'dsh-ab-btn' + (st.humanTakeover ? ' takeover' : ''),
             onClick: function () { send({ type: 'takeover', enabled: !st.humanTakeover }); }
           }, st.humanTakeover ? '交还 AI' : '接管'),
-          h('span', {
-            style: {
-              fontSize: '11px',
-              opacity: 0.78,
-              padding: '2px 6px',
-              borderRadius: '99px',
-              background: st.aiBusy ? 'rgba(65,124,91,.18)' : 'rgba(128,128,128,.12)',
-              whiteSpace: 'nowrap'
-            }
-          }, statusText)
+          h('span', { className: 'dsh-ab-pill' }, statusText)
         ),
 
         st.error ? h('div', {
@@ -455,7 +399,8 @@ window.__ModuleLoader__.load({
             h('div', { style: { fontSize: '12px', opacity: 0.72 } }, '在上方输入网址回车，或点击下方按钮启动持久化 Chromium'),
             h('button', {
               type: 'button',
-              style: Object.assign({}, segActiveStyle, { padding: '7px 14px', fontSize: '13px', borderRadius: '8px' }),
+              className: 'dsh-ab-btn active',
+              style: { padding: '7px 14px', fontSize: '13px', borderRadius: '8px' },
               onClick: function () { send({ type: 'goto', url: urlInput || 'http://starfallmiracle.top:8765/' }); }
             }, '启动并打开')
           ) : h('canvas', {
