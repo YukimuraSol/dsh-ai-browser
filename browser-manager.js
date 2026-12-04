@@ -54,6 +54,7 @@ export class BrowserManager {
     this.aiBusy = false
     this.aiAction = ''
     this.humanTakeover = false
+    this.aiCursor = { visible: false, x: 0, y: 0, label: '', at: 0 }
 
     this.screencastActive = false
     this._lastFrameAt = 0
@@ -88,6 +89,13 @@ export class BrowserManager {
 
   broadcastState() {
     this.broadcast({ type: 'state', ...this.getState() })
+  }
+
+  emitCursor(x, y, label, ripple = false) {
+    const cx = clampInt(x, 0, this.viewport.width, Math.round(this.viewport.width / 2))
+    const cy = clampInt(y, 0, this.viewport.height, Math.round(this.viewport.height / 2))
+    this.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), at: Date.now() }
+    this.broadcast({ type: 'cursor', visible: true, x: cx, y: cy, label: this.aiCursor.label, ripple: !!ripple })
   }
 
   addClient(client) {
@@ -330,6 +338,7 @@ export class BrowserManager {
       let targetUrl = String(url || '').trim()
       if (!targetUrl) throw new Error('url is required')
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) targetUrl = 'https://' + targetUrl
+      this.emitCursor(this.viewport.width * 0.5, 42, `打开 ${targetUrl.slice(0, 36)}`)
       const waitUntil = opts.waitUntil || 'domcontentloaded'
       const timeout = clampInt(opts.timeoutMs, 1000, 60000, 20000)
       const resp = await page.goto(targetUrl, { waitUntil, timeout })
@@ -355,6 +364,7 @@ export class BrowserManager {
   async snapshot(opts = {}) {
     return this._withAiLock('snapshot', async () => {
       const page = await this.ensureStarted()
+      this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '读取页面元素…')
       const maxItems = clampInt(opts.maxItems, 10, 300, 120)
       const data = await page.evaluate((limit) => {
         const isVisible = (el) => {
@@ -439,18 +449,27 @@ export class BrowserManager {
         const timeout = clampInt(step.timeoutMs, 500, 30000, 10000)
         const t0 = Date.now()
         try {
+          const targetDesc = String(step.text || step.name || step.selector || '').slice(0, 24)
           if (action === 'click') {
             if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
+              this.emitCursor(step.x, step.y, '点击坐标', true)
               await page.mouse.click(step.x, step.y)
             } else {
-              await this._resolveLocator(page, step).click({ timeout })
+              const loc = this._resolveLocator(page, step)
+              const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
+              if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `点击 ${targetDesc}` : '点击元素', true)
+              await loc.click({ timeout })
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'fill') {
-            await this._resolveLocator(page, step).fill(String(step.value ?? ''), { timeout })
+            const loc = this._resolveLocator(page, step)
+            const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
+            if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `输入 ${targetDesc}` : '输入文本')
+            await loc.fill(String(step.value ?? ''), { timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'press') {
             const key = String(step.key || 'Enter')
+            this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || this.viewport.height * 0.5, `按键 ${key}`)
             if (step.selector || step.role || step.text) {
               await this._resolveLocator(page, step).press(key, { timeout })
             } else {
@@ -458,11 +477,15 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'hover') {
-            await this._resolveLocator(page, step).hover({ timeout })
+            const loc = this._resolveLocator(page, step)
+            const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
+            if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `悬停 ${targetDesc}` : '悬停元素')
+            await loc.hover({ timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
             const dy = Number(step.dy) || 400
+            this.emitCursor(this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? '向下滚动' : '向上滚动')
             if (step.selector) {
               await page.locator(step.selector).first().evaluate((el, d) => el.scrollBy(d.dx, d.dy), { dx, dy })
             } else {
@@ -470,6 +493,7 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'wait') {
+            this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 120, '等待响应…')
             if (step.selector || step.role || step.text) {
               const wantVisible = !step.state || step.state === 'visible'
               await this._resolveLocator(page, step, wantVisible).waitFor({ state: step.state || 'visible', timeout })
@@ -478,10 +502,15 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'box') {
-            const box = await this._resolveLocator(page, step).boundingBox({ timeout })
+            const loc = this._resolveLocator(page, step)
+            const box = await loc.boundingBox({ timeout })
+            if (box) this.emitCursor(box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `测量 ${targetDesc}` : '测量坐标')
             results.push({ index: i, action, ok: true, box, ms: Date.now() - t0 })
           } else if (action === 'text') {
-            const text = await this._resolveLocator(page, step).innerText({ timeout })
+            const loc = this._resolveLocator(page, step)
+            const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
+            if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `读取 ${targetDesc}` : '读取文本')
+            const text = await loc.innerText({ timeout })
             results.push({ index: i, action, ok: true, text: text.slice(0, 500), ms: Date.now() - t0 })
           } else {
             throw new Error(`Unsupported action: ${action}`)
@@ -511,6 +540,7 @@ export class BrowserManager {
 
   async screenshot(opts = {}) {
     return this._withAiLock('screenshot', async () => {
+      this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '正在截图…')
       return this._capturePng(!!opts.fullPage, opts.path)
     })
   }
