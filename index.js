@@ -61,18 +61,38 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const runningAgents = new Set()
+    let activeTools = 0
+
     ctx.on('agent/status', ({ agent, status }) => {
       const id = agent && (agent.id || agent)
       if (status === 'running') {
         if (id) runningAgents.add(id)
       } else if (status === 'idle') {
         if (id) runningAgents.delete(id)
-        if (runningAgents.size === 0) manager.hideCursor()
+        if (runningAgents.size === 0) {
+          activeTools = 0
+          manager.hideCursor()
+        }
       }
     }, { global: true })
 
+    ctx.on('tools/pre-execute', (exec, next) => {
+      activeTools++
+      const toolName = exec && exec.name ? String(exec.name) : ''
+      if (toolName && !toolName.startsWith('browser_') && manager.aiCursor.visible && !manager.aiBusy && !manager.humanTakeover) {
+        const x = manager.aiCursor.x || Math.round(manager.viewport.width / 2)
+        const y = manager.aiCursor.y || 90
+        manager.emitCursor(x, y, `调用 ${toolName}`, false, false, 'pointer').catch(() => {})
+      }
+      return next()
+    }, { global: true })
+
+    ctx.on('tools/result', () => {
+      activeTools = Math.max(0, activeTools - 1)
+    }, { global: true })
+
     ctx.on('agent/assistant-stream', ({ frame }) => {
-      if (frame && frame.type === 'start' && !manager.aiBusy) {
+      if (frame && frame.type === 'start' && !manager.aiBusy && activeTools === 0) {
         manager.emitThinking()
       }
     }, { global: true })
@@ -170,16 +190,24 @@ export function apply(ctx, config = {}) {
   }))
 
   ctx.tools.register(defineTool({
-    name: 'browser_tabs',
-    description: 'List, switch, open, or close tabs in the built-in DSH AI browser ("list" | "switch" | "new" | "close").',
+    name: 'browser_control',
+    description: 'Manage DSH AI browser viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — desktop/mobile work even when the sidebar is closed; follow auto-downgrades to desktop when closed), manage tabs ("tab_list" | "tab_switch" | "tab_new" | "tab_close"), or close the browser ("close").',
     timeoutMs: 15000,
     parameters: {
-      action: { type: 'string', required: true, description: 'list | switch | new | close' },
-      index: { type: 'number', description: '0-based tab index for "switch" or "close".' }
+      action: { type: 'string', required: true, description: 'viewport | tab_list | tab_switch | tab_new | tab_close | close' },
+      viewport: { type: 'string', description: 'For action="viewport": "follow" | "desktop" | "mobile".' },
+      width: { type: 'number', description: 'Optional custom viewport width (paired with height for action="viewport").' },
+      height: { type: 'number', description: 'Optional custom viewport height (paired with width for action="viewport").' },
+      index: { type: 'number', description: '0-based tab index for "tab_switch" or "tab_close".' }
     },
     output: jsonOutput,
     execute: async (args) => {
-      return cleanJson(await manager.manageTabs(args.action, args.index))
+      return cleanJson(await manager.manageControl(args.action, {
+        viewport: args.viewport,
+        width: args.width,
+        height: args.height,
+        index: args.index
+      }))
     }
   }))
 
@@ -266,17 +294,6 @@ export function apply(ctx, config = {}) {
     output: jsonOutput,
     execute: async (args) => {
       return cleanJson(await manager.screenshot({ fullPage: !!args.fullPage, path: args.path }))
-    }
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'browser_close',
-    description: 'Close the running DSH AI browser instance and free memory (persistent profile cookies remain on disk).',
-    timeoutMs: 15000,
-    parameters: {},
-    output: jsonOutput,
-    execute: async () => {
-      return cleanJson(await manager.close())
     }
   }))
 }

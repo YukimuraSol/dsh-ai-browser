@@ -214,6 +214,15 @@ window.__ModuleLoader__.load({
               if (!urlEditingRef.current && msg.url && msg.url !== 'about:blank') {
                 setUrlInput(msg.url);
               }
+              if (msg.viewportMode === 'follow' && visibleRef.current && stageRef.current && msg.viewport) {
+                var sr = stageRef.current.getBoundingClientRect();
+                var sw = Math.round(sr.width);
+                var sh = Math.round(sr.height);
+                if (sw >= 320 && sh >= 240 && (Math.abs(sw - msg.viewport.width) >= 8 || Math.abs(sh - msg.viewport.height) >= 8)) {
+                  lastFollowRef.current = { w: sw, h: sh };
+                  send({ type: 'viewport', mode: 'follow', width: sw, height: sh });
+                }
+              }
               if (msg.aiBusy) {
                 clearTimeout(cursorTimerRef.current);
               }

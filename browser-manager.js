@@ -58,6 +58,9 @@ export class BrowserManager {
 
     this.screencastActive = false
     this._lastFrameAt = 0
+    this._lastPointerAt = 0
+    this._thinkingTimer = null
+    this._restoreFollowOnVisible = false
     this.lastFrame = null
 
     /** @type {Set<{ send: (obj: any) => void, sendBinary?: (buf: Buffer) => void, visible: boolean }>} */
@@ -85,6 +88,7 @@ export class BrowserManager {
       aiBusy: this.aiBusy,
       aiAction: this.aiAction,
       humanTakeover: this.humanTakeover,
+      sidebarVisible: this.hasVisibleClient(),
       clients: this.clients.size
     }
   }
@@ -112,6 +116,10 @@ export class BrowserManager {
   }
 
   hideCursor() {
+    if (this._thinkingTimer) {
+      clearTimeout(this._thinkingTimer)
+      this._thinkingTimer = null
+    }
     if (!this.aiCursor.visible) return
     this.aiCursor.visible = false
     this.aiCursor.label = ''
@@ -120,6 +128,16 @@ export class BrowserManager {
 
   emitThinking() {
     if (!this.aiCursor.visible || this.aiBusy || this.humanTakeover) return
+    const elapsed = Date.now() - this._lastPointerAt
+    if (elapsed < 650) {
+      if (!this._thinkingTimer) {
+        this._thinkingTimer = setTimeout(() => {
+          this._thinkingTimer = null
+          this.emitThinking()
+        }, 650 - elapsed)
+      }
+      return
+    }
     const x = this.aiCursor.x || Math.round(this.viewport.width / 2)
     const y = this.aiCursor.y || 90
     this.aiCursor = { visible: true, x, y, label: 'Thinking...', mode: 'thinking', at: Date.now() }
@@ -142,10 +160,29 @@ export class BrowserManager {
     const cx = clampInt(x, 0, this.viewport.width, Math.round(this.viewport.width / 2))
     const cy = clampInt(y, 0, this.viewport.height, Math.round(this.viewport.height / 2))
     const dist = Math.hypot(cx - prevX, cy - prevY)
+    if (mode === 'pointer') {
+      this._lastPointerAt = Date.now()
+      if (this._thinkingTimer) {
+        clearTimeout(this._thinkingTimer)
+        this._thinkingTimer = null
+      }
+    }
     this.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), mode, at: Date.now() }
     this.broadcast({ type: 'cursor', visible: true, x: cx, y: cy, label: this.aiCursor.label, mode, ripple: !!ripple })
     if (glideWait && dist > 14 && this.page && !this.page.isClosed()) {
       await this.page.waitForTimeout(220)
+    }
+  }
+
+  async _syncSidebarVisibilityFallback() {
+    if (!this.hasVisibleClient()) {
+      if (this.viewportMode === 'follow') {
+        this._restoreFollowOnVisible = true
+        await this.setViewportMode('desktop', null, { internalAutoFallback: true }).catch(() => {})
+      }
+    } else if (this._restoreFollowOnVisible && this.viewportMode === 'desktop') {
+      this._restoreFollowOnVisible = false
+      await this.setViewportMode('follow', null, { internalAutoFallback: true }).catch(() => {})
     }
   }
 
@@ -155,11 +192,13 @@ export class BrowserManager {
     if (this.lastFrame && client.visible) {
       try { client.send({ type: 'frame', data: this.lastFrame.data, meta: this.lastFrame.meta }) } catch {}
     }
+    this._syncSidebarVisibilityFallback().catch(() => {})
     this._syncScreencast().catch(() => {})
   }
 
   removeClient(client) {
     this.clients.delete(client)
+    this._syncSidebarVisibilityFallback().catch(() => {})
     this._syncScreencast().catch(() => {})
   }
 
@@ -168,6 +207,7 @@ export class BrowserManager {
     if (client.visible && this.lastFrame) {
       try { client.send({ type: 'frame', data: this.lastFrame.data, meta: this.lastFrame.meta }) } catch {}
     }
+    this._syncSidebarVisibilityFallback().catch(() => {})
     this._syncScreencast().catch(() => {})
   }
 
@@ -293,17 +333,17 @@ export class BrowserManager {
     await this.ensureStarted()
     const pages = this.context.pages().filter((p) => !p.isClosed())
     if (action === 'list') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_tabs · list', false, false, 'pointer')
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_list', false, false, 'pointer')
       return this.getStatus()
     }
     if (action === 'new') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_tabs · new', false, false, 'pointer')
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_new', false, false, 'pointer')
       const np = await this.context.newPage()
       await this._attachPage(np)
       return this.getStatus()
     }
     if (action === 'switch') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, `browser_tabs · switch #${index}`, false, false, 'pointer')
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · tab_switch #${index}`, false, false, 'pointer')
       const idx = clampInt(index, 0, Math.max(0, pages.length - 1), 0)
       const target = pages[idx]
       if (!target) throw new Error(`Tab index ${index} not found`)
@@ -312,7 +352,7 @@ export class BrowserManager {
       return this.getStatus()
     }
     if (action === 'close') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_tabs · close', false, false, 'pointer')
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
       const idx = index == null ? pages.indexOf(this.page) : clampInt(index, 0, Math.max(0, pages.length - 1), 0)
       const target = pages[idx]
       if (!target) throw new Error(`Tab index ${index} not found`)
@@ -326,9 +366,46 @@ export class BrowserManager {
     throw new Error(`Unsupported tab action: ${action}`)
   }
 
+  async manageControl(action, opts = {}) {
+    const act = String(action || '').trim()
+    if (act === 'close') {
+      return this.close()
+    }
+    if (act === 'viewport') {
+      const vp = opts.viewport
+      const customSize = (opts.width && opts.height) ? { width: opts.width, height: opts.height } : null
+      const mode = customSize ? 'custom' : vp
+      if (!mode) throw new Error('viewport ("follow" | "desktop" | "mobile") or width/height is required')
+      if (this.page && !this.page.isClosed()) {
+        await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · 视图 ${mode}`, false, false, 'pointer')
+      }
+      const res = await this.setViewportMode(mode, customSize)
+      return { ...res, sidebarVisible: this.hasVisibleClient() }
+    }
+    const tabMap = {
+      tab_list: 'list',
+      list: 'list',
+      tab_new: 'new',
+      new: 'new',
+      tab_switch: 'switch',
+      switch: 'switch',
+      tab_close: 'close',
+      close_tab: 'close'
+    }
+    if (tabMap[act]) {
+      return this.manageTabs(tabMap[act], opts.index)
+    }
+    throw new Error(`Unsupported control action: ${action}`)
+  }
+
   _resolveViewport() {
     if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
     if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
+    if (!this.hasVisibleClient()) {
+      this._restoreFollowOnVisible = true
+      this.viewportMode = 'desktop'
+      return { ...VIEWPORT_PRESETS.desktop }
+    }
     return {
       width: clampInt(this.followSize.width, 320, 2560, 960),
       height: clampInt(this.followSize.height, 240, 1600, 760)
@@ -357,9 +434,20 @@ export class BrowserManager {
     }
   }
 
-  async setViewportMode(mode, customSize) {
-    if (mode === 'desktop' || mode === 'mobile' || mode === 'follow') {
+  async setViewportMode(mode, customSize, opts = {}) {
+    let downgraded = false
+    if (mode === 'desktop' || mode === 'mobile') {
       this.viewportMode = mode
+      if (!opts.internalAutoFallback) this._restoreFollowOnVisible = false
+    } else if (mode === 'follow') {
+      if (!this.hasVisibleClient()) {
+        this._restoreFollowOnVisible = true
+        this.viewportMode = 'desktop'
+        downgraded = true
+      } else {
+        this.viewportMode = 'follow'
+        if (!opts.internalAutoFallback) this._restoreFollowOnVisible = false
+      }
     }
     if (customSize && customSize.width && customSize.height) {
       const w = clampInt(customSize.width, 320, 2560, this.viewport.width)
@@ -368,6 +456,7 @@ export class BrowserManager {
         this.followSize = { width: w, height: h }
       }
       if (mode === 'custom') {
+        this._restoreFollowOnVisible = false
         this.viewportMode = 'custom'
         this.viewport = { width: w, height: h }
       }
@@ -382,7 +471,13 @@ export class BrowserManager {
       await this.page.setViewportSize(target)
     }
     this.broadcastState()
-    return { ...this.viewport, mode: this.viewportMode }
+    const out = { ...this.viewport, mode: this.viewportMode }
+    if (downgraded) {
+      out.requestedMode = 'follow'
+      out.downgraded = true
+      out.reason = 'Sidebar is closed; automatically downgraded from follow to desktop (1440x900) until sidebar reopens.'
+    }
+    return out
   }
 
   setTakeover(flag) {
