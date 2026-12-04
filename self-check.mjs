@@ -39,10 +39,23 @@ async function run() {
     assert.ok(frames > 0, 'Expected at least 1 CDP screencast frame')
     console.log('   OK screencast frames received:', frames)
 
-    console.log('3. Taking interactive snapshot...')
+    console.log('3. Taking interactive snapshot (and verifying lossless JSON)...')
     const snap = await mgr.snapshot({ maxItems: 50 })
     assert.ok(Array.isArray(snap.items) && snap.items.length > 0, 'Expected visible interactive elements')
+    for (const item of snap.items) {
+      for (const [k, v] of Object.entries(item)) {
+        assert.notEqual(v, undefined, `Snapshot item property "${k}" must not be undefined`)
+      }
+    }
     console.log('   OK snapshot items:', snap.items.length)
+
+    console.log('3b. Clicking visible "登录" button via text locator (skipping hidden #btnLogin)...')
+    const clickLogin = await mgr.act([
+      { action: 'click', text: '登录' },
+      { action: 'click', selector: '#btnSrvCmdPinClose' }
+    ])
+    assert.ok(clickLogin.results[0].ok, 'Clicking visible 登录 should succeed fast: ' + JSON.stringify(clickLogin))
+    console.log('   OK clicked visible 登录 in', clickLogin.results[0].ms, 'ms')
 
     console.log('4. Running batch PTC act (click tab + wait + measure box)...')
     const act = await mgr.act([

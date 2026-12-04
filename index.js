@@ -125,6 +125,7 @@ export function apply(ctx, config = {}) {
 
   // --- PTC-friendly Agent Tools ---
 
+  const cleanJson = (v) => JSON.parse(JSON.stringify(v))
   const jsonOutput = {
     schema: {
       type: 'object',
@@ -150,7 +151,7 @@ export function apply(ctx, config = {}) {
       const vp = (args.width && args.height)
         ? { width: args.width, height: args.height }
         : args.viewport
-      return manager.open(args.url, { viewport: vp })
+      return cleanJson(await manager.open(args.url, { viewport: vp }))
     }
   }))
 
@@ -164,10 +165,10 @@ export function apply(ctx, config = {}) {
     },
     output: jsonOutput,
     execute: async (args) => {
-      return manager.snapshot({
+      return cleanJson(await manager.snapshot({
         maxItems: args.maxItems,
         includeScreenshot: !!args.includeScreenshot
-      })
+      }))
     }
   }))
 
@@ -203,7 +204,7 @@ export function apply(ctx, config = {}) {
     },
     output: jsonOutput,
     execute: async (args) => {
-      return manager.act(args.steps)
+      return cleanJson(await manager.act(args.steps))
     }
   }))
 
@@ -217,7 +218,7 @@ export function apply(ctx, config = {}) {
     },
     output: jsonOutput,
     execute: async (args) => {
-      return manager.screenshot({ fullPage: !!args.fullPage, path: args.path })
+      return cleanJson(await manager.screenshot({ fullPage: !!args.fullPage, path: args.path }))
     }
   }))
 
@@ -228,7 +229,7 @@ export function apply(ctx, config = {}) {
     parameters: {},
     output: jsonOutput,
     execute: async () => {
-      return manager.close()
+      return cleanJson(await manager.close())
     }
   }))
 }

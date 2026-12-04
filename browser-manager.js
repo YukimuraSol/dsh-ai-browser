@@ -384,13 +384,15 @@ export class BrowserManager {
           if (!isVisible(el)) continue
           const r = el.getBoundingClientRect()
           const text = (el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 80)
-          items.push({
+          const item = {
             tag: el.tagName.toLowerCase(),
-            role: el.getAttribute('role') || undefined,
             selector: cssHint(el),
             text,
             box: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
-          })
+          }
+          const roleAttr = el.getAttribute('role')
+          if (roleAttr) item.role = roleAttr
+          items.push(item)
         }
         return {
           title: document.title || '',
@@ -412,11 +414,16 @@ export class BrowserManager {
     })
   }
 
-  _resolveLocator(page, step) {
-    if (step.selector) return page.locator(step.selector).first()
-    if (step.role) return page.getByRole(step.role, step.name ? { name: step.name } : undefined).first()
-    if (step.text) return page.getByText(step.text, { exact: !!step.exact }).first()
-    throw new Error(`Step "${step.action}" requires selector, role, or text`)
+  _resolveLocator(page, step, visibleOnly = true) {
+    let loc
+    if (step.selector) loc = page.locator(step.selector)
+    else if (step.role) loc = page.getByRole(step.role, step.name ? { name: step.name } : undefined)
+    else if (step.text) loc = page.getByText(step.text, { exact: !!step.exact })
+    else throw new Error(`Step "${step.action}" requires selector, role, or text`)
+    if (visibleOnly && typeof loc.filter === 'function') {
+      return loc.filter({ visible: true }).first()
+    }
+    return loc.first()
   }
 
   async act(steps = []) {
@@ -464,7 +471,8 @@ export class BrowserManager {
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'wait') {
             if (step.selector || step.role || step.text) {
-              await this._resolveLocator(page, step).waitFor({ state: step.state || 'visible', timeout })
+              const wantVisible = !step.state || step.state === 'visible'
+              await this._resolveLocator(page, step, wantVisible).waitFor({ state: step.state || 'visible', timeout })
             } else {
               await page.waitForTimeout(clampInt(step.ms, 10, 10000, 300))
             }
