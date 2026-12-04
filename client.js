@@ -57,12 +57,27 @@ window.__ModuleLoader__.load({
         '.dsh-ab-reticle{position:relative;width:18px;height:18px;display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:2px;filter:drop-shadow(0 1px 3px rgba(0,0,0,.45))}',
         '.dsh-ab-reticle i{display:block;width:5px;height:5px;border-radius:50%;background:#fff;border:1.5px solid #24382f;animation:dshAbPulse 1.1s ease-in-out infinite}',
         '.dsh-ab-reticle i:nth-child(2){animation-delay:.15s}.dsh-ab-reticle i:nth-child(3){animation-delay:.3s}.dsh-ab-reticle i:nth-child(4){animation-delay:.45s}',
+        '.dsh-ab-pointer{position:relative;width:20px;height:20px;display:flex;align-items:flex-start;justify-content:flex-start;filter:drop-shadow(0 2px 4px rgba(0,0,0,.45))}',
         '.dsh-ab-ripple{position:absolute;left:-5px;top:-5px;width:28px;height:28px;border-radius:50%;border:2px solid rgba(65,124,91,.85);animation:dshAbRipple .48s ease-out forwards}',
         '.dsh-ab-tag{padding:3px 9px;border-radius:999px;background:rgba(24,28,34,.92);color:#f3f6f4;font-size:11px;font-weight:550;line-height:1.25;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.14);max-width:200px;overflow:hidden;text-overflow:ellipsis}',
         '@keyframes dshAbPulse{0%,100%{transform:scale(.88);opacity:.75}50%{transform:scale(1.12);opacity:1}}',
         '@keyframes dshAbRipple{from{transform:scale(.45);opacity:.95}to{transform:scale(1.65);opacity:0}}'
       ].join('');
       document.head.appendChild(style);
+    }
+
+    function PointerIcon() {
+      return h('svg', {
+        width: 18,
+        height: 18,
+        viewBox: '0 0 24 24',
+        fill: '#ffffff',
+        stroke: '#181c22',
+        strokeWidth: 2,
+        strokeLinejoin: 'round'
+      },
+        h('path', { d: 'M4 3l7.2 17 2.6-6.2L20 11.2 4 3z' })
+      );
     }
 
     function BrowserIcon(size) {
@@ -97,9 +112,10 @@ window.__ModuleLoader__.load({
       var rafScheduledRef = useRef(false);
       var cursorTimerRef = useRef(0);
 
-      var _c = useState({ visible: false, x: 0, y: 0, label: '', rippleKey: 0 });
+      var _c = useState({ visible: false, x: 0, y: 0, label: '', mode: 'thinking', rippleKey: 0 });
       var cursor = _c[0];
       var setCursor = _c[1];
+      var lastFollowRef = useRef({ w: 0, h: 0 });
 
       var _s = useState({
         connected: false,
@@ -163,15 +179,16 @@ window.__ModuleLoader__.load({
                 var latestBuf = pendingFrameRef.current;
                 pendingFrameRef.current = null;
                 if (!latestBuf || !canvasRef.current) return;
-                var vp = stateRef.current.viewport || { width: 1280, height: 800 };
                 var blob = new Blob([latestBuf], { type: 'image/jpeg' });
                 if (typeof createImageBitmap === 'function') {
                   createImageBitmap(blob).then(function (bmp) {
                     var c = canvasRef.current;
                     if (!c) { bmp.close(); return; }
-                    if (c.width !== vp.width || c.height !== vp.height) { c.width = vp.width; c.height = vp.height; }
+                    var bw = bmp.width || 1280;
+                    var bh = bmp.height || 800;
+                    if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
                     var ctx2d = c.getContext('2d');
-                    if (ctx2d) ctx2d.drawImage(bmp, 0, 0, vp.width, vp.height);
+                    if (ctx2d) ctx2d.drawImage(bmp, 0, 0, bw, bh);
                     bmp.close();
                   }).catch(function () {});
                 }
@@ -200,7 +217,7 @@ window.__ModuleLoader__.load({
               if (!msg.aiBusy) {
                 setCursor(function (prev) {
                   if (!prev.visible) return prev;
-                  return Object.assign({}, prev, { label: 'Thinking...' });
+                  return Object.assign({}, prev, { label: 'Thinking...', mode: 'thinking' });
                 });
                 clearTimeout(cursorTimerRef.current);
                 cursorTimerRef.current = setTimeout(function () {
@@ -217,6 +234,7 @@ window.__ModuleLoader__.load({
                   x: Number(msg.x) || 0,
                   y: Number(msg.y) || 0,
                   label: msg.label || 'Thinking...',
+                  mode: msg.mode || 'pointer',
                   rippleKey: msg.ripple ? (prev.rippleKey + 1) : prev.rippleKey
                 };
               });
@@ -269,7 +287,7 @@ window.__ModuleLoader__.load({
         send({ type: 'visibility', visible: visible });
       }, [visible]);
 
-      // ResizeObserver for "follow" viewport mode
+      // ResizeObserver for "follow" viewport mode (with 8px deadband to prevent jitter/redraw loops)
       useEffect(function () {
         var stage = stageRef.current;
         if (!stage || typeof ResizeObserver === 'undefined') return;
@@ -278,10 +296,14 @@ window.__ModuleLoader__.load({
           clearTimeout(resizeTimerRef.current);
           resizeTimerRef.current = setTimeout(function () {
             var r = stage.getBoundingClientRect();
-            if (r.width >= 320 && r.height >= 240) {
-              send({ type: 'viewport', mode: 'follow', width: Math.round(r.width), height: Math.round(r.height) });
-            }
-          }, 180);
+            var w = Math.round(r.width);
+            var h2 = Math.round(r.height);
+            if (w < 320 || h2 < 240) return;
+            var last = lastFollowRef.current;
+            if (Math.abs(w - last.w) < 8 && Math.abs(h2 - last.h) < 8) return;
+            lastFollowRef.current = { w: w, h: h2 };
+            send({ type: 'viewport', mode: 'follow', width: w, height: h2 });
+          }, 280);
         });
         ro.observe(stage);
         return function () {
@@ -508,13 +530,21 @@ window.__ModuleLoader__.load({
               style: {
                 left: (Math.max(0, Math.min(100, (cursor.x / (st.viewport.width || 1280)) * 100))) + '%',
                 top: (Math.max(0, Math.min(100, (cursor.y / (st.viewport.height || 800)) * 100))) + '%',
-                opacity: cursor.visible ? 1 : 0
+                opacity: cursor.visible ? 1 : 0,
+                transform: cursor.mode === 'pointer'
+                  ? ((cursor.x / (st.viewport.width || 1280)) > 0.65 ? 'translate(calc(-100% + 4px), -2px)' : 'translate(-4px, -2px)')
+                  : undefined
               }
             },
-              h('span', { className: 'dsh-ab-reticle' },
-                h('i', null), h('i', null), h('i', null), h('i', null),
-                cursor.rippleKey > 0 ? h('span', { key: cursor.rippleKey, className: 'dsh-ab-ripple' }) : null
-              ),
+              cursor.mode === 'pointer'
+                ? h('span', { className: 'dsh-ab-pointer' },
+                    PointerIcon(),
+                    cursor.rippleKey > 0 ? h('span', { key: cursor.rippleKey, className: 'dsh-ab-ripple', style: { left: '-10px', top: '-10px' } }) : null
+                  )
+                : h('span', { className: 'dsh-ab-reticle' },
+                    h('i', null), h('i', null), h('i', null), h('i', null),
+                    cursor.rippleKey > 0 ? h('span', { key: cursor.rippleKey, className: 'dsh-ab-ripple' }) : null
+                  ),
               cursor.label ? h('span', { className: 'dsh-ab-tag' }, cursor.label) : null
             ) : null
           )

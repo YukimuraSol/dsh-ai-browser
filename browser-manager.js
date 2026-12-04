@@ -54,7 +54,7 @@ export class BrowserManager {
     this.aiBusy = false
     this.aiAction = ''
     this.humanTakeover = false
-    this.aiCursor = { visible: false, x: 0, y: 0, label: '', at: 0 }
+    this.aiCursor = { visible: false, x: 0, y: 0, label: '', mode: 'thinking', at: 0 }
 
     this.screencastActive = false
     this._lastFrameAt = 0
@@ -118,14 +118,14 @@ export class BrowserManager {
     this.broadcast({ type: 'state', ...this.getState() })
   }
 
-  async emitCursor(x, y, label, ripple = false, glideWait = false) {
+  async emitCursor(x, y, label, ripple = false, glideWait = false, mode = 'pointer') {
     const prevX = this.aiCursor.x
     const prevY = this.aiCursor.y
     const cx = clampInt(x, 0, this.viewport.width, Math.round(this.viewport.width / 2))
     const cy = clampInt(y, 0, this.viewport.height, Math.round(this.viewport.height / 2))
     const dist = Math.hypot(cx - prevX, cy - prevY)
-    this.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), at: Date.now() }
-    this.broadcast({ type: 'cursor', visible: true, x: cx, y: cy, label: this.aiCursor.label, ripple: !!ripple })
+    this.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), mode, at: Date.now() }
+    this.broadcast({ type: 'cursor', visible: true, x: cx, y: cy, label: this.aiCursor.label, mode, ripple: !!ripple })
     if (glideWait && dist > 14 && this.page && !this.page.isClosed()) {
       await this.page.waitForTimeout(220)
     }
@@ -322,8 +322,8 @@ export class BrowserManager {
         await this.cdp.send('Page.startScreencast', {
           format: 'jpeg',
           quality: this.screencastQuality,
-          maxWidth: Math.min(this.viewport.width, 1600),
-          maxHeight: Math.min(this.viewport.height, 1200),
+          maxWidth: 1600,
+          maxHeight: 1200,
           everyNthFrame: 1
         })
       } catch {
@@ -358,11 +358,6 @@ export class BrowserManager {
     this.viewport = target
     if (this.page && !this.page.isClosed() && changed) {
       await this.page.setViewportSize(target)
-      if (this.screencastActive) {
-        this.screencastActive = false
-        try { await this.cdp.send('Page.stopScreencast') } catch {}
-        await this._syncScreencast()
-      }
     }
     this.broadcastState()
     return { ...this.viewport, mode: this.viewportMode }
@@ -469,7 +464,7 @@ export class BrowserManager {
   async snapshot(opts = {}) {
     return this._withAiLock('snapshot', async () => {
       const page = await this.ensureStarted()
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '读取页面元素…', false, false)
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '读取页面元素…', false, false, 'thinking')
       const maxItems = clampInt(opts.maxItems, 10, 300, 120)
       const data = await page.evaluate((limit) => {
         const isVisible = (el) => {
@@ -598,7 +593,7 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'wait') {
-            await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 120, '等待响应…', false, false)
+            await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 120, '等待响应…', false, false, 'thinking')
             if (step.selector || step.role || step.text) {
               const wantVisible = !step.state || step.state === 'visible'
               await this._resolveLocator(page, step, wantVisible).waitFor({ state: step.state || 'visible', timeout })
@@ -645,7 +640,7 @@ export class BrowserManager {
 
   async screenshot(opts = {}) {
     return this._withAiLock('screenshot', async () => {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '正在截图…', false, false)
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '正在截图…', false, false, 'thinking')
       return this._capturePng(!!opts.fullPage, opts.path)
     })
   }
