@@ -261,6 +261,7 @@ export class BrowserManager {
   }
 
   async handleInput(msg) {
+    if (!this.humanTakeover) return
     const page = await this.ensureStarted()
     if (!this.cdp || page.isClosed()) return
     const kind = msg.kind

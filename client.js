@@ -213,6 +213,7 @@ window.__ModuleLoader__.load({
       }
 
       function onMouse(eventType, e) {
+        if (!stateRef.current.humanTakeover) return;
         if (canvasRef.current && eventType === 'mousePressed') {
           try { canvasRef.current.focus(); } catch (err) {}
         }
@@ -235,6 +236,7 @@ window.__ModuleLoader__.load({
       }
 
       function onWheel(e) {
+        if (!stateRef.current.humanTakeover) return;
         e.preventDefault();
         var pt = mapCanvasCoords(e);
         send({
@@ -249,6 +251,7 @@ window.__ModuleLoader__.load({
       }
 
       function onKey(eventType, e) {
+        if (!stateRef.current.humanTakeover) return;
         if (e.isComposing) return;
         if (e.key === 'F5' || (e.ctrlKey && (e.key === 'r' || e.key === 'R'))) return;
         e.preventDefault();
@@ -281,20 +284,55 @@ window.__ModuleLoader__.load({
       }
 
       var btnStyle = {
-        padding: '4px 8px',
+        padding: '4px 9px',
         borderRadius: '6px',
-        border: '1px solid var(--border, rgba(128,128,128,.25))',
+        border: '1px solid rgba(255,255,255,.22)',
+        background: 'rgba(255,255,255,.06)',
+        color: 'inherit',
+        cursor: 'pointer',
+        fontSize: '12px',
+        lineHeight: '1.2',
+        opacity: 0.9
+      };
+
+      var segGroupStyle = {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '2px',
+        padding: '2px',
+        borderRadius: '8px',
+        background: 'rgba(128,128,128,.16)',
+        border: '1px solid rgba(255,255,255,.14)'
+      };
+
+      var segBtnStyle = {
+        padding: '3px 8px',
+        borderRadius: '6px',
+        border: '1px solid transparent',
         background: 'transparent',
         color: 'inherit',
         cursor: 'pointer',
         fontSize: '12px',
-        lineHeight: '1.2'
+        lineHeight: '1.2',
+        opacity: 0.7
       };
 
-      var activeBtnStyle = Object.assign({}, btnStyle, {
-        background: 'rgba(65,124,91,.18)',
-        borderColor: 'rgba(65,124,91,.55)',
-        fontWeight: 600
+      var segActiveStyle = Object.assign({}, segBtnStyle, {
+        background: '#417c5b',
+        borderColor: '#59a379',
+        color: '#ffffff',
+        fontWeight: 600,
+        opacity: 1,
+        boxShadow: '0 1px 4px rgba(0,0,0,.25)'
+      });
+
+      var takeoverActiveStyle = Object.assign({}, btnStyle, {
+        background: '#d97706',
+        borderColor: '#f59e0b',
+        color: '#ffffff',
+        fontWeight: 600,
+        opacity: 1,
+        boxShadow: '0 1px 4px rgba(0,0,0,.25)'
       });
 
       var statusText = !st.connected
@@ -357,14 +395,14 @@ window.__ModuleLoader__.load({
               }
             })
           ),
-          h('div', { style: { display: 'flex', gap: '4px', alignItems: 'center' } },
-            h('button', { type: 'button', style: st.viewportMode === 'follow' ? activeBtnStyle : btnStyle, onClick: function () { setMode('follow'); } }, '跟随'),
-            h('button', { type: 'button', style: st.viewportMode === 'desktop' ? activeBtnStyle : btnStyle, onClick: function () { setMode('desktop'); } }, '桌面'),
-            h('button', { type: 'button', style: st.viewportMode === 'mobile' ? activeBtnStyle : btnStyle, onClick: function () { setMode('mobile'); } }, '手机')
+          h('div', { style: segGroupStyle },
+            h('button', { type: 'button', style: st.viewportMode === 'follow' ? segActiveStyle : segBtnStyle, onClick: function () { setMode('follow'); } }, '跟随'),
+            h('button', { type: 'button', style: st.viewportMode === 'desktop' ? segActiveStyle : segBtnStyle, onClick: function () { setMode('desktop'); } }, '桌面'),
+            h('button', { type: 'button', style: st.viewportMode === 'mobile' ? segActiveStyle : segBtnStyle, onClick: function () { setMode('mobile'); } }, '手机')
           ),
           h('button', {
             type: 'button',
-            style: st.humanTakeover ? Object.assign({}, btnStyle, { background: 'rgba(217,119,6,.2)', borderColor: 'rgba(217,119,6,.6)', fontWeight: 600 }) : btnStyle,
+            style: st.humanTakeover ? takeoverActiveStyle : btnStyle,
             onClick: function () { send({ type: 'takeover', enabled: !st.humanTakeover }); }
           }, st.humanTakeover ? '交还 AI' : '接管'),
           h('span', {
@@ -417,12 +455,13 @@ window.__ModuleLoader__.load({
             h('div', { style: { fontSize: '12px', opacity: 0.72 } }, '在上方输入网址回车，或点击下方按钮启动持久化 Chromium'),
             h('button', {
               type: 'button',
-              style: Object.assign({}, activeBtnStyle, { padding: '7px 14px', fontSize: '13px' }),
+              style: Object.assign({}, segActiveStyle, { padding: '7px 14px', fontSize: '13px', borderRadius: '8px' }),
               onClick: function () { send({ type: 'goto', url: urlInput || 'http://starfallmiracle.top:8765/' }); }
             }, '启动并打开')
           ) : h('canvas', {
             ref: canvasRef,
             tabIndex: 0,
+            title: st.humanTakeover ? '已接管：可直接点击、滚轮与键盘输入' : '只读预览中：点击工具栏「接管」后可手动操作',
             onMouseDown: function (e) { onMouse('mousePressed', e); },
             onMouseUp: function (e) { onMouse('mouseReleased', e); },
             onMouseMove: function (e) { onMouse('mouseMoved', e); },
@@ -437,7 +476,7 @@ window.__ModuleLoader__.load({
               height: st.viewportMode === 'follow' ? '100%' : 'auto',
               objectFit: 'contain',
               outline: 'none',
-              cursor: 'default',
+              cursor: st.humanTakeover ? 'pointer' : 'default',
               boxShadow: st.viewportMode === 'follow' ? 'none' : '0 8px 28px rgba(0,0,0,.18)',
               borderRadius: st.viewportMode === 'follow' ? '0' : '6px'
             }
