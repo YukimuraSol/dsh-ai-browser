@@ -86,6 +86,9 @@ export function apply(ctx, config = {}) {
           visible: true,
           send(obj) {
             if (ws.readyState === 1) ws.send(JSON.stringify(obj))
+          },
+          sendBinary(buf) {
+            if (ws.readyState === 1) ws.send(buf, { binary: true })
           }
         }
         manager.addClient(client)
@@ -135,6 +138,31 @@ export function apply(ctx, config = {}) {
     },
     render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
   }
+
+  ctx.tools.register(defineTool({
+    name: 'browser_status',
+    description: 'Check whether the built-in DSH AI browser is running, its current URL, title, viewport, open tabs, and whether human takeover mode is active (does not launch the browser if closed).',
+    timeoutMs: 10000,
+    parameters: {},
+    output: jsonOutput,
+    execute: async () => {
+      return cleanJson(await manager.getStatus())
+    }
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'browser_tabs',
+    description: 'List, switch, open, or close tabs in the built-in DSH AI browser ("list" | "switch" | "new" | "close").',
+    timeoutMs: 15000,
+    parameters: {
+      action: { type: 'string', required: true, description: 'list | switch | new | close' },
+      index: { type: 'number', description: '0-based tab index for "switch" or "close".' }
+    },
+    output: jsonOutput,
+    execute: async (args) => {
+      return cleanJson(await manager.manageTabs(args.action, args.index))
+    }
+  }))
 
   ctx.tools.register(defineTool({
     name: 'browser_open',

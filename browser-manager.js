@@ -60,18 +60,26 @@ export class BrowserManager {
     this._lastFrameAt = 0
     this.lastFrame = null
 
-    /** @type {Set<{ send: (obj: any) => void, visible: boolean }>} */
+    /** @type {Set<{ send: (obj: any) => void, sendBinary?: (buf: Buffer) => void, visible: boolean }>} */
     this.clients = new Set()
+    this._setupPageListeners = this._setupPageListeners.bind(this)
   }
 
   getState() {
     let url = 'about:blank'
+    let title = ''
     try {
-      if (this.page && !this.page.isClosed()) url = this.page.url() || 'about:blank'
+      if (this.page && !this.page.isClosed()) {
+        url = this.page.url() || 'about:blank'
+      }
     } catch {}
+    const pages = this.context ? this.context.pages().filter((p) => !p.isClosed()) : []
     return {
       running: !!(this.context && this.page && !this.page.isClosed()),
       url,
+      title,
+      tabCount: pages.length,
+      activeTabIndex: this.page ? Math.max(0, pages.indexOf(this.page)) : 0,
       viewportMode: this.viewportMode,
       viewport: { ...this.viewport },
       aiBusy: this.aiBusy,
@@ -79,6 +87,25 @@ export class BrowserManager {
       humanTakeover: this.humanTakeover,
       clients: this.clients.size
     }
+  }
+
+  async getStatus() {
+    const st = this.getState()
+    if (this.page && !this.page.isClosed()) {
+      st.title = await this.page.title().catch(() => '')
+    }
+    if (this.context) {
+      const pages = this.context.pages().filter((p) => !p.isClosed())
+      st.tabs = await Promise.all(pages.map(async (p, idx) => ({
+        index: idx,
+        active: p === this.page,
+        url: p.url() || 'about:blank',
+        title: await p.title().catch(() => '')
+      })))
+    } else {
+      st.tabs = []
+    }
+    return st
   }
 
   broadcast(payload) {
@@ -91,11 +118,17 @@ export class BrowserManager {
     this.broadcast({ type: 'state', ...this.getState() })
   }
 
-  emitCursor(x, y, label, ripple = false) {
+  async emitCursor(x, y, label, ripple = false, glideWait = false) {
+    const prevX = this.aiCursor.x
+    const prevY = this.aiCursor.y
     const cx = clampInt(x, 0, this.viewport.width, Math.round(this.viewport.width / 2))
     const cy = clampInt(y, 0, this.viewport.height, Math.round(this.viewport.height / 2))
+    const dist = Math.hypot(cx - prevX, cy - prevY)
     this.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), at: Date.now() }
     this.broadcast({ type: 'cursor', visible: true, x: cx, y: cy, label: this.aiCursor.label, ripple: !!ripple })
+    if (glideWait && dist > 14 && this.page && !this.page.isClosed()) {
+      await this.page.waitForTimeout(220)
+    }
   }
 
   addClient(client) {
@@ -159,21 +192,54 @@ export class BrowserManager {
 
     this.context = await pw.chromium.launchPersistentContext(this.profileDir, launchOpts)
     const pages = this.context.pages()
-    this.page = pages.length > 0 ? pages[0] : await this.context.newPage()
-    this.viewport = this.page.viewportSize() || this._resolveViewport()
-
-    this.page.on('framenavigated', (frame) => {
-      if (frame === this.page.mainFrame()) this.broadcastState()
+    const firstPage = pages.length > 0 ? pages[0] : await this.context.newPage()
+    this.context.on('page', async (newPage) => {
+      try { await this._attachPage(newPage) } catch {}
     })
-    this.page.on('load', () => this.broadcastState())
-    this.page.on('close', () => {
-      this.page = null
-      this.cdp = null
+    await this._attachPage(firstPage)
+    return this.page
+  }
+
+  _setupPageListeners(p) {
+    p.on('framenavigated', (frame) => {
+      if (p === this.page && frame === p.mainFrame()) this.broadcastState()
+    })
+    p.on('load', () => {
+      if (p === this.page) this.broadcastState()
+    })
+    p.on('close', () => {
+      if (p !== this.page) {
+        this.broadcastState()
+        return
+      }
+      const rest = this.context ? this.context.pages().filter((x) => !x.isClosed()) : []
+      if (rest.length > 0) {
+        this._attachPage(rest[rest.length - 1]).catch(() => {})
+      } else {
+        this.page = null
+        this.cdp = null
+        this.screencastActive = false
+        this.broadcastState()
+      }
+    })
+  }
+
+  async _attachPage(p) {
+    if (!p || p.isClosed()) return
+    if (this.cdp && this.screencastActive) {
       this.screencastActive = false
-      this.broadcastState()
-    })
-
-    this.cdp = await this.context.newCDPSession(this.page)
+      try { await this.cdp.send('Page.stopScreencast') } catch {}
+    }
+    this.page = p
+    if (!p.__dshListenersAttached) {
+      p.__dshListenersAttached = true
+      this._setupPageListeners(p)
+    }
+    this.viewport = p.viewportSize() || this._resolveViewport()
+    if (p.viewportSize()?.width !== this.viewport.width || p.viewportSize()?.height !== this.viewport.height) {
+      await p.setViewportSize(this.viewport).catch(() => {})
+    }
+    this.cdp = await this.context.newCDPSession(p)
     this.cdp.on('Page.screencastFrame', async (ev) => {
       try {
         await this.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
@@ -187,16 +253,55 @@ export class BrowserManager {
         height: ev.metadata?.deviceHeight || this.viewport.height,
         timestamp: ev.metadata?.timestamp || now / 1000
       }
-      this.lastFrame = { data: ev.data, meta }
+      const buf = Buffer.from(ev.data, 'base64')
+      this.lastFrame = { data: ev.data, buf, meta }
       for (const c of this.clients) {
         if (!c.visible) continue
-        try { c.send({ type: 'frame', data: ev.data, meta }) } catch {}
+        try {
+          if (typeof c.sendBinary === 'function') {
+            c.sendBinary(buf)
+          } else {
+            c.send({ type: 'frame', data: ev.data, meta })
+          }
+        } catch {}
       }
     })
 
     this.broadcastState()
     await this._syncScreencast()
-    return this.page
+  }
+
+  async manageTabs(action, index) {
+    await this.ensureStarted()
+    const pages = this.context.pages().filter((p) => !p.isClosed())
+    if (action === 'list') {
+      return this.getStatus()
+    }
+    if (action === 'new') {
+      const np = await this.context.newPage()
+      await this._attachPage(np)
+      return this.getStatus()
+    }
+    if (action === 'switch') {
+      const idx = clampInt(index, 0, Math.max(0, pages.length - 1), 0)
+      const target = pages[idx]
+      if (!target) throw new Error(`Tab index ${index} not found`)
+      await target.bringToFront().catch(() => {})
+      await this._attachPage(target)
+      return this.getStatus()
+    }
+    if (action === 'close') {
+      const idx = index == null ? pages.indexOf(this.page) : clampInt(index, 0, Math.max(0, pages.length - 1), 0)
+      const target = pages[idx]
+      if (!target) throw new Error(`Tab index ${index} not found`)
+      if (pages.length <= 1) {
+        await this.close()
+        return { closed: true, tabs: [] }
+      }
+      await target.close()
+      return this.getStatus()
+    }
+    throw new Error(`Unsupported tab action: ${action}`)
   }
 
   _resolveViewport() {
@@ -338,7 +443,7 @@ export class BrowserManager {
       let targetUrl = String(url || '').trim()
       if (!targetUrl) throw new Error('url is required')
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) targetUrl = 'https://' + targetUrl
-      this.emitCursor(this.viewport.width * 0.5, 42, `打开 ${targetUrl.slice(0, 36)}`)
+      await this.emitCursor(this.viewport.width * 0.5, 42, `打开 ${targetUrl.slice(0, 32)}`, false, true)
       const waitUntil = opts.waitUntil || 'domcontentloaded'
       const timeout = clampInt(opts.timeoutMs, 1000, 60000, 20000)
       const resp = await page.goto(targetUrl, { waitUntil, timeout })
@@ -364,7 +469,7 @@ export class BrowserManager {
   async snapshot(opts = {}) {
     return this._withAiLock('snapshot', async () => {
       const page = await this.ensureStarted()
-      this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '读取页面元素…')
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '读取页面元素…', false, false)
       const maxItems = clampInt(opts.maxItems, 10, 300, 120)
       const data = await page.evaluate((limit) => {
         const isVisible = (el) => {
@@ -452,24 +557,24 @@ export class BrowserManager {
           const targetDesc = String(step.text || step.name || step.selector || '').slice(0, 24)
           if (action === 'click') {
             if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
-              this.emitCursor(step.x, step.y, '点击坐标', true)
+              await this.emitCursor(step.x, step.y, '点击坐标', true, true)
               await page.mouse.click(step.x, step.y)
             } else {
               const loc = this._resolveLocator(page, step)
               const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-              if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `点击 ${targetDesc}` : '点击元素', true)
+              if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `点击 ${targetDesc}` : '点击元素', true, true)
               await loc.click({ timeout })
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'fill') {
             const loc = this._resolveLocator(page, step)
             const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `输入 ${targetDesc}` : '输入文本')
+            if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `输入 ${targetDesc}` : '输入文本', false, true)
             await loc.fill(String(step.value ?? ''), { timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'press') {
             const key = String(step.key || 'Enter')
-            this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || this.viewport.height * 0.5, `按键 ${key}`)
+            await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || this.viewport.height * 0.5, `按键 ${key}`, false, false)
             if (step.selector || step.role || step.text) {
               await this._resolveLocator(page, step).press(key, { timeout })
             } else {
@@ -479,13 +584,13 @@ export class BrowserManager {
           } else if (action === 'hover') {
             const loc = this._resolveLocator(page, step)
             const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `悬停 ${targetDesc}` : '悬停元素')
+            if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `悬停 ${targetDesc}` : '悬停元素', false, true)
             await loc.hover({ timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
             const dy = Number(step.dy) || 400
-            this.emitCursor(this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? '向下滚动' : '向上滚动')
+            await this.emitCursor(this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? '向下滚动' : '向上滚动', false, true)
             if (step.selector) {
               await page.locator(step.selector).first().evaluate((el, d) => el.scrollBy(d.dx, d.dy), { dx, dy })
             } else {
@@ -493,7 +598,7 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'wait') {
-            this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 120, '等待响应…')
+            await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 120, '等待响应…', false, false)
             if (step.selector || step.role || step.text) {
               const wantVisible = !step.state || step.state === 'visible'
               await this._resolveLocator(page, step, wantVisible).waitFor({ state: step.state || 'visible', timeout })
@@ -504,12 +609,12 @@ export class BrowserManager {
           } else if (action === 'box') {
             const loc = this._resolveLocator(page, step)
             const box = await loc.boundingBox({ timeout })
-            if (box) this.emitCursor(box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `测量 ${targetDesc}` : '测量坐标')
+            if (box) await this.emitCursor(box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `测量 ${targetDesc}` : '测量坐标', false, true)
             results.push({ index: i, action, ok: true, box, ms: Date.now() - t0 })
           } else if (action === 'text') {
             const loc = this._resolveLocator(page, step)
             const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `读取 ${targetDesc}` : '读取文本')
+            if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `读取 ${targetDesc}` : '读取文本', false, true)
             const text = await loc.innerText({ timeout })
             results.push({ index: i, action, ok: true, text: text.slice(0, 500), ms: Date.now() - t0 })
           } else {
@@ -540,7 +645,7 @@ export class BrowserManager {
 
   async screenshot(opts = {}) {
     return this._withAiLock('screenshot', async () => {
-      this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '正在截图…')
+      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, '正在截图…', false, false)
       return this._capturePng(!!opts.fullPage, opts.path)
     })
   }

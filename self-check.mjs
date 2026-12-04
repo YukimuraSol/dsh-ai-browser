@@ -74,7 +74,16 @@ async function run() {
     assert.equal(vp.height, 844)
     console.log('   OK mobile viewport:', vp)
 
-    console.log('6. Testing screenshot capture...')
+    console.log('6. Testing browser_status and browser_tabs...')
+    const st1 = await mgr.getStatus()
+    assert.equal(st1.running, true)
+    assert.ok(st1.tabs.length >= 1)
+    const tabRes = await mgr.manageTabs('new')
+    assert.equal(tabRes.tabs.length, 2)
+    await mgr.manageTabs('close', 1)
+    console.log('   OK status & tabs verified')
+
+    console.log('7. Testing screenshot capture...')
     const shot = await mgr.screenshot()
     assert.ok(existsSync(shot.path), 'Screenshot file should exist')
     console.log('   OK screenshot:', shot.path)

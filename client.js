@@ -52,7 +52,8 @@ window.__ModuleLoader__.load({
         '.dsh-ab-url:focus{border-color:rgba(255,255,255,.35) !important;background:rgba(0,0,0,.22)}',
         '.dsh-ab-pill{font-size:11px;padding:3px 8px;border-radius:99px;background:rgba(255,255,255,.1);color:var(--dsw-alias-label-secondary,rgba(255,255,255,.8));white-space:nowrap}',
         '.dsh-ab-stage-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;max-width:100%;max-height:100%}',
-        '.dsh-ab-cursor{position:absolute;pointer-events:none;z-index:20;display:flex;align-items:center;gap:6px;transform:translate(-9px,-9px);transition:left .28s cubic-bezier(.22,.8,.28,1),top .28s cubic-bezier(.22,.8,.28,1),opacity .25s ease}',
+        '.dsh-ab-cursor{position:absolute;pointer-events:none;z-index:20;display:flex;align-items:center;gap:6px;transform:translate(-9px,-9px);transition:left .22s cubic-bezier(.22,.8,.28,1),top .22s cubic-bezier(.22,.8,.28,1),opacity .25s ease}',
+        '.dsh-ab-cursor.flip{flex-direction:row-reverse;transform:translate(calc(-100% + 9px),-9px)}',
         '.dsh-ab-reticle{position:relative;width:18px;height:18px;display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:2px;filter:drop-shadow(0 1px 3px rgba(0,0,0,.45))}',
         '.dsh-ab-reticle i{display:block;width:5px;height:5px;border-radius:50%;background:#fff;border:1.5px solid #24382f;animation:dshAbPulse 1.1s ease-in-out infinite}',
         '.dsh-ab-reticle i:nth-child(2){animation-delay:.15s}.dsh-ab-reticle i:nth-child(3){animation-delay:.3s}.dsh-ab-reticle i:nth-child(4){animation-delay:.45s}',
@@ -137,6 +138,7 @@ window.__ModuleLoader__.load({
         function connect() {
           if (disposed) return;
           var ws = new WebSocket(buildWsUrl());
+          ws.binaryType = 'arraybuffer';
           wsRef.current = ws;
 
           ws.onopen = function () {
@@ -152,6 +154,30 @@ window.__ModuleLoader__.load({
           };
 
           ws.onmessage = function (ev) {
+            if (ev.data instanceof ArrayBuffer) {
+              pendingFrameRef.current = ev.data;
+              if (rafScheduledRef.current) return;
+              rafScheduledRef.current = true;
+              requestAnimationFrame(function () {
+                rafScheduledRef.current = false;
+                var latestBuf = pendingFrameRef.current;
+                pendingFrameRef.current = null;
+                if (!latestBuf || !canvasRef.current) return;
+                var vp = stateRef.current.viewport || { width: 1280, height: 800 };
+                var blob = new Blob([latestBuf], { type: 'image/jpeg' });
+                if (typeof createImageBitmap === 'function') {
+                  createImageBitmap(blob).then(function (bmp) {
+                    var c = canvasRef.current;
+                    if (!c) { bmp.close(); return; }
+                    if (c.width !== vp.width || c.height !== vp.height) { c.width = vp.width; c.height = vp.height; }
+                    var ctx2d = c.getContext('2d');
+                    if (ctx2d) ctx2d.drawImage(bmp, 0, 0, vp.width, vp.height);
+                    bmp.close();
+                  }).catch(function () {});
+                }
+              });
+              return;
+            }
             var msg;
             try { msg = JSON.parse(ev.data); } catch (e) { return; }
             if (msg.type === 'state') {
@@ -179,7 +205,7 @@ window.__ModuleLoader__.load({
                 clearTimeout(cursorTimerRef.current);
                 cursorTimerRef.current = setTimeout(function () {
                   setCursor(function (prev) { return Object.assign({}, prev, { visible: false }); });
-                }, 2600);
+                }, 25000);
               } else {
                 clearTimeout(cursorTimerRef.current);
               }
@@ -196,44 +222,23 @@ window.__ModuleLoader__.load({
               });
               cursorTimerRef.current = setTimeout(function () {
                 setCursor(function (prev) { return Object.assign({}, prev, { visible: false }); });
-              }, 4000);
+              }, 25000);
             } else if (msg.type === 'frame' && msg.data) {
-              pendingFrameRef.current = msg;
-              if (rafScheduledRef.current) return;
-              rafScheduledRef.current = true;
-              requestAnimationFrame(function () {
-                rafScheduledRef.current = false;
-                var latest = pendingFrameRef.current;
-                pendingFrameRef.current = null;
-                var canvas = canvasRef.current;
-                if (!latest || !canvas) return;
-                var w = (latest.meta && latest.meta.width) || 1280;
-                var h2 = (latest.meta && latest.meta.height) || 800;
-                if (typeof createImageBitmap === 'function') {
-                  var bin = atob(latest.data);
-                  var arr = new Uint8Array(bin.length);
-                  for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-                  var blob = new Blob([arr], { type: 'image/jpeg' });
-                  createImageBitmap(blob).then(function (bmp) {
-                    var c = canvasRef.current;
-                    if (!c) { bmp.close(); return; }
-                    if (c.width !== w || c.height !== h2) { c.width = w; c.height = h2; }
-                    var ctx2d = c.getContext('2d');
-                    if (ctx2d) ctx2d.drawImage(bmp, 0, 0, w, h2);
-                    bmp.close();
-                  }).catch(function () {});
-                } else {
-                  var img = new Image();
-                  img.onload = function () {
-                    var c = canvasRef.current;
-                    if (!c) return;
-                    if (c.width !== w || c.height !== h2) { c.width = w; c.height = h2; }
-                    var ctx2d = c.getContext('2d');
-                    if (ctx2d) ctx2d.drawImage(img, 0, 0, w, h2);
-                  };
-                  img.src = 'data:image/jpeg;base64,' + latest.data;
-                }
-              });
+              var bin = atob(msg.data);
+              var arr = new Uint8Array(bin.length);
+              for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+              var blob2 = new Blob([arr], { type: 'image/jpeg' });
+              if (typeof createImageBitmap === 'function') {
+                createImageBitmap(blob2).then(function (bmp) {
+                  var c = canvasRef.current;
+                  var vp = stateRef.current.viewport || { width: 1280, height: 800 };
+                  if (!c) { bmp.close(); return; }
+                  if (c.width !== vp.width || c.height !== vp.height) { c.width = vp.width; c.height = vp.height; }
+                  var ctx2d = c.getContext('2d');
+                  if (ctx2d) ctx2d.drawImage(bmp, 0, 0, vp.width, vp.height);
+                  bmp.close();
+                }).catch(function () {});
+              }
             } else if (msg.type === 'error') {
               setSt(function (prev) { return Object.assign({}, prev, { error: msg.message || 'error' }); });
             }
@@ -499,7 +504,7 @@ window.__ModuleLoader__.load({
               }
             }),
             cursor.visible && !st.humanTakeover ? h('div', {
-              className: 'dsh-ab-cursor',
+              className: 'dsh-ab-cursor' + ((cursor.x / (st.viewport.width || 1280)) > 0.65 ? ' flip' : ''),
               style: {
                 left: (Math.max(0, Math.min(100, (cursor.x / (st.viewport.width || 1280)) * 100))) + '%',
                 top: (Math.max(0, Math.min(100, (cursor.y / (st.viewport.height || 800)) * 100))) + '%',
