@@ -1,0 +1,527 @@
+import { createRequire } from 'node:module'
+import { existsSync, mkdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+
+const DEFAULT_EXECUTABLE_PATH = 'D:\\OpenCode\\playwright-browsers\\chromium-1248\\chrome-win64\\chrome.exe'
+const DEFAULT_PLAYWRIGHT_PATH = 'D:\\cursor编程文件\\工作区1相关\\工作区1\\node_modules\\playwright-core'
+
+export const VIEWPORT_PRESETS = {
+  desktop: { width: 1440, height: 900 },
+  mobile: { width: 390, height: 844 }
+}
+
+function clampInt(n, min, max, fallback) {
+  const v = Math.round(Number(n))
+  if (!Number.isFinite(v)) return fallback
+  return Math.max(min, Math.min(max, v))
+}
+
+function loadPlaywright(playwrightPath) {
+  const req = createRequire(import.meta.url)
+  const candidates = []
+  if (playwrightPath) candidates.push(playwrightPath)
+  candidates.push(DEFAULT_PLAYWRIGHT_PATH, 'playwright-core', 'playwright')
+  let lastErr = null
+  for (const id of candidates) {
+    try {
+      const mod = req(id)
+      if (mod && mod.chromium) return mod
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw new Error(`Unable to resolve playwright-core: ${lastErr ? lastErr.message : 'not found'}`)
+}
+
+export class BrowserManager {
+  constructor(options = {}) {
+    this.executablePath = options.executablePath || DEFAULT_EXECUTABLE_PATH
+    this.playwrightPath = options.playwrightPath || DEFAULT_PLAYWRIGHT_PATH
+    this.profileDir = options.profileDir || join(process.cwd(), 'ai-browser-profile')
+    this.shotsDir = options.shotsDir || join(process.cwd(), 'ai-browser-shots')
+    this.screencastQuality = clampInt(options.screencastQuality, 25, 95, 75)
+    this.maxFps = clampInt(options.maxFps, 1, 30, 15)
+
+    this.context = null
+    this.page = null
+    this.cdp = null
+    this._launchPromise = null
+
+    this.viewportMode = options.defaultViewportMode || 'follow'
+    this.viewport = { width: 1280, height: 800 }
+    this.followSize = { width: 960, height: 760 }
+
+    this.aiBusy = false
+    this.aiAction = ''
+    this.humanTakeover = false
+
+    this.screencastActive = false
+    this._lastFrameAt = 0
+    this.lastFrame = null
+
+    /** @type {Set<{ send: (obj: any) => void, visible: boolean }>} */
+    this.clients = new Set()
+  }
+
+  getState() {
+    let url = 'about:blank'
+    try {
+      if (this.page && !this.page.isClosed()) url = this.page.url() || 'about:blank'
+    } catch {}
+    return {
+      running: !!(this.context && this.page && !this.page.isClosed()),
+      url,
+      viewportMode: this.viewportMode,
+      viewport: { ...this.viewport },
+      aiBusy: this.aiBusy,
+      aiAction: this.aiAction,
+      humanTakeover: this.humanTakeover,
+      clients: this.clients.size
+    }
+  }
+
+  broadcast(payload) {
+    for (const c of this.clients) {
+      try { c.send(payload) } catch {}
+    }
+  }
+
+  broadcastState() {
+    this.broadcast({ type: 'state', ...this.getState() })
+  }
+
+  addClient(client) {
+    this.clients.add(client)
+    try { client.send({ type: 'state', ...this.getState() }) } catch {}
+    if (this.lastFrame && client.visible) {
+      try { client.send({ type: 'frame', data: this.lastFrame.data, meta: this.lastFrame.meta }) } catch {}
+    }
+    this._syncScreencast().catch(() => {})
+  }
+
+  removeClient(client) {
+    this.clients.delete(client)
+    this._syncScreencast().catch(() => {})
+  }
+
+  setClientVisible(client, visible) {
+    client.visible = !!visible
+    if (client.visible && this.lastFrame) {
+      try { client.send({ type: 'frame', data: this.lastFrame.data, meta: this.lastFrame.meta }) } catch {}
+    }
+    this._syncScreencast().catch(() => {})
+  }
+
+  hasVisibleClient() {
+    for (const c of this.clients) {
+      if (c.visible) return true
+    }
+    return false
+  }
+
+  async ensureStarted() {
+    if (this.context && this.page && !this.page.isClosed()) {
+      return this.page
+    }
+    if (this._launchPromise) return this._launchPromise
+    this._launchPromise = this._launch().finally(() => {
+      this._launchPromise = null
+    })
+    return this._launchPromise
+  }
+
+  async _launch() {
+    const pw = loadPlaywright(this.playwrightPath)
+    mkdirSync(this.profileDir, { recursive: true })
+    mkdirSync(this.shotsDir, { recursive: true })
+
+    const launchOpts = {
+      headless: true,
+      viewport: this._resolveViewport(),
+      ignoreHTTPSErrors: true,
+      args: [
+        '--disable-blink-features=AutomationControlled',
+        '--no-first-run',
+        '--no-default-browser-check'
+      ]
+    }
+    if (this.executablePath && existsSync(this.executablePath)) {
+      launchOpts.executablePath = this.executablePath
+    }
+
+    this.context = await pw.chromium.launchPersistentContext(this.profileDir, launchOpts)
+    const pages = this.context.pages()
+    this.page = pages.length > 0 ? pages[0] : await this.context.newPage()
+    this.viewport = this.page.viewportSize() || this._resolveViewport()
+
+    this.page.on('framenavigated', (frame) => {
+      if (frame === this.page.mainFrame()) this.broadcastState()
+    })
+    this.page.on('load', () => this.broadcastState())
+    this.page.on('close', () => {
+      this.page = null
+      this.cdp = null
+      this.screencastActive = false
+      this.broadcastState()
+    })
+
+    this.cdp = await this.context.newCDPSession(this.page)
+    this.cdp.on('Page.screencastFrame', async (ev) => {
+      try {
+        await this.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
+      } catch {}
+      const now = Date.now()
+      const minGap = Math.floor(1000 / this.maxFps)
+      if (now - this._lastFrameAt < minGap) return
+      this._lastFrameAt = now
+      const meta = {
+        width: ev.metadata?.deviceWidth || this.viewport.width,
+        height: ev.metadata?.deviceHeight || this.viewport.height,
+        timestamp: ev.metadata?.timestamp || now / 1000
+      }
+      this.lastFrame = { data: ev.data, meta }
+      for (const c of this.clients) {
+        if (!c.visible) continue
+        try { c.send({ type: 'frame', data: ev.data, meta }) } catch {}
+      }
+    })
+
+    this.broadcastState()
+    await this._syncScreencast()
+    return this.page
+  }
+
+  _resolveViewport() {
+    if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
+    if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
+    return {
+      width: clampInt(this.followSize.width, 320, 2560, 960),
+      height: clampInt(this.followSize.height, 240, 1600, 760)
+    }
+  }
+
+  async _syncScreencast() {
+    if (!this.cdp || !this.page || this.page.isClosed()) return
+    const want = this.hasVisibleClient()
+    if (want && !this.screencastActive) {
+      this.screencastActive = true
+      try {
+        await this.cdp.send('Page.startScreencast', {
+          format: 'jpeg',
+          quality: this.screencastQuality,
+          maxWidth: Math.min(this.viewport.width, 1600),
+          maxHeight: Math.min(this.viewport.height, 1200),
+          everyNthFrame: 1
+        })
+      } catch {
+        this.screencastActive = false
+      }
+    } else if (!want && this.screencastActive) {
+      this.screencastActive = false
+      try { await this.cdp.send('Page.stopScreencast') } catch {}
+    }
+  }
+
+  async setViewportMode(mode, customSize) {
+    if (mode === 'desktop' || mode === 'mobile' || mode === 'follow') {
+      this.viewportMode = mode
+    }
+    if (customSize && customSize.width && customSize.height) {
+      const w = clampInt(customSize.width, 320, 2560, this.viewport.width)
+      const h = clampInt(customSize.height, 240, 1600, this.viewport.height)
+      if (this.viewportMode === 'follow') {
+        this.followSize = { width: w, height: h }
+      }
+      if (mode === 'custom') {
+        this.viewportMode = 'custom'
+        this.viewport = { width: w, height: h }
+      }
+    }
+    const target = mode === 'custom' && customSize
+      ? { width: clampInt(customSize.width, 320, 2560, 1280), height: clampInt(customSize.height, 240, 1600, 800) }
+      : this._resolveViewport()
+
+    const changed = target.width !== this.viewport.width || target.height !== this.viewport.height
+    this.viewport = target
+    if (this.page && !this.page.isClosed() && changed) {
+      await this.page.setViewportSize(target)
+      if (this.screencastActive) {
+        this.screencastActive = false
+        try { await this.cdp.send('Page.stopScreencast') } catch {}
+        await this._syncScreencast()
+      }
+    }
+    this.broadcastState()
+    return { ...this.viewport, mode: this.viewportMode }
+  }
+
+  setTakeover(flag) {
+    this.humanTakeover = !!flag
+    this.broadcastState()
+  }
+
+  async handleInput(msg) {
+    const page = await this.ensureStarted()
+    if (!this.cdp || page.isClosed()) return
+    const kind = msg.kind
+    if (kind === 'mouse') {
+      const x = clampInt(msg.x, 0, this.viewport.width, 0)
+      const y = clampInt(msg.y, 0, this.viewport.height, 0)
+      await this.cdp.send('Input.dispatchMouseEvent', {
+        type: msg.eventType, // mousePressed | mouseReleased | mouseMoved
+        x,
+        y,
+        button: msg.button || 'left',
+        clickCount: msg.clickCount || (msg.eventType === 'mouseMoved' ? 0 : 1),
+        modifiers: msg.modifiers || 0
+      })
+    } else if (kind === 'wheel') {
+      const x = clampInt(msg.x, 0, this.viewport.width, 0)
+      const y = clampInt(msg.y, 0, this.viewport.height, 0)
+      await this.cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x,
+        y,
+        deltaX: Number(msg.deltaX) || 0,
+        deltaY: Number(msg.deltaY) || 0,
+        modifiers: msg.modifiers || 0
+      })
+    } else if (kind === 'key') {
+      await this.cdp.send('Input.dispatchKeyEvent', {
+        type: msg.eventType, // keyDown | keyUp | rawKeyDown | char
+        key: msg.key || '',
+        code: msg.code || '',
+        text: msg.text || undefined,
+        windowsVirtualKeyCode: msg.keyCode || 0,
+        modifiers: msg.modifiers || 0
+      })
+    } else if (kind === 'insertText' && typeof msg.text === 'string' && msg.text.length > 0) {
+      await this.cdp.send('Input.insertText', { text: msg.text })
+    }
+  }
+
+  async _withAiLock(label, fn) {
+    if (this.humanTakeover) {
+      throw new Error('Browser is currently in manual human takeover mode. Ask the user to release takeover before continuing.')
+    }
+    this.aiBusy = true
+    this.aiAction = label
+    this.broadcastState()
+    try {
+      return await fn()
+    } finally {
+      this.aiBusy = false
+      this.aiAction = ''
+      this.broadcastState()
+    }
+  }
+
+  async open(url, opts = {}) {
+    return this._withAiLock(`open ${url}`, async () => {
+      if (opts.viewport) {
+        if (typeof opts.viewport === 'string') {
+          await this.setViewportMode(opts.viewport)
+        } else if (typeof opts.viewport === 'object' && opts.viewport.width && opts.viewport.height) {
+          await this.setViewportMode('custom', opts.viewport)
+        }
+      }
+      const page = await this.ensureStarted()
+      let targetUrl = String(url || '').trim()
+      if (!targetUrl) throw new Error('url is required')
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) targetUrl = 'https://' + targetUrl
+      const waitUntil = opts.waitUntil || 'domcontentloaded'
+      const timeout = clampInt(opts.timeoutMs, 1000, 60000, 20000)
+      const resp = await page.goto(targetUrl, { waitUntil, timeout })
+      this.broadcastState()
+      return {
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        status: resp ? resp.status() : null,
+        viewport: { ...this.viewport, mode: this.viewportMode }
+      }
+    })
+  }
+
+  async navigateNav(action) {
+    const page = await this.ensureStarted()
+    if (action === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
+    else if (action === 'forward') await page.goForward({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
+    else if (action === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
+    this.broadcastState()
+    return { url: page.url(), title: await page.title().catch(() => '') }
+  }
+
+  async snapshot(opts = {}) {
+    return this._withAiLock('snapshot', async () => {
+      const page = await this.ensureStarted()
+      const maxItems = clampInt(opts.maxItems, 10, 300, 120)
+      const data = await page.evaluate((limit) => {
+        const isVisible = (el) => {
+          const r = el.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) return false
+          const cs = getComputedStyle(el)
+          return cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity || '1') > 0
+        }
+        const cssHint = (el) => {
+          if (el.id) return '#' + CSS.escape(el.id)
+          const dt = el.getAttribute('data-testid') || el.getAttribute('data-tab') || el.getAttribute('data-hometab')
+          if (dt) {
+            const attr = el.hasAttribute('data-testid') ? 'data-testid' : el.hasAttribute('data-tab') ? 'data-tab' : 'data-hometab'
+            return `${el.tagName.toLowerCase()}[${attr}="${dt}"]`
+          }
+          const name = el.getAttribute('name')
+          if (name) return `${el.tagName.toLowerCase()}[name="${name}"]`
+          const aria = el.getAttribute('aria-label')
+          if (aria) return `${el.tagName.toLowerCase()}[aria-label="${aria.slice(0, 40)}"]`
+          const cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\s+/).filter(Boolean).slice(0, 2)
+          return el.tagName.toLowerCase() + (cls.length ? '.' + cls.join('.') : '')
+        }
+        const nodes = document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="tab"],[role="link"],[tabindex]')
+        const items = []
+        for (const el of nodes) {
+          if (items.length >= limit) break
+          if (!isVisible(el)) continue
+          const r = el.getBoundingClientRect()
+          const text = (el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 80)
+          items.push({
+            tag: el.tagName.toLowerCase(),
+            role: el.getAttribute('role') || undefined,
+            selector: cssHint(el),
+            text,
+            box: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
+          })
+        }
+        return {
+          title: document.title || '',
+          url: location.href,
+          scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY), h: document.documentElement.scrollHeight },
+          items
+        }
+      }, maxItems)
+
+      const result = {
+        ...data,
+        viewport: { ...this.viewport, mode: this.viewportMode }
+      }
+      if (opts.includeScreenshot) {
+        const shot = await this._capturePng(false)
+        result.screenshotPath = shot.path
+      }
+      return result
+    })
+  }
+
+  _resolveLocator(page, step) {
+    if (step.selector) return page.locator(step.selector).first()
+    if (step.role) return page.getByRole(step.role, step.name ? { name: step.name } : undefined).first()
+    if (step.text) return page.getByText(step.text, { exact: !!step.exact }).first()
+    throw new Error(`Step "${step.action}" requires selector, role, or text`)
+  }
+
+  async act(steps = []) {
+    if (!Array.isArray(steps) || steps.length === 0) {
+      throw new Error('steps must be a non-empty array')
+    }
+    return this._withAiLock(`act (${steps.length} steps)`, async () => {
+      const page = await this.ensureStarted()
+      const results = []
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i] || {}
+        const action = String(step.action || '').trim()
+        const timeout = clampInt(step.timeoutMs, 500, 30000, 10000)
+        const t0 = Date.now()
+        try {
+          if (action === 'click') {
+            if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
+              await page.mouse.click(step.x, step.y)
+            } else {
+              await this._resolveLocator(page, step).click({ timeout })
+            }
+            results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'fill') {
+            await this._resolveLocator(page, step).fill(String(step.value ?? ''), { timeout })
+            results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'press') {
+            const key = String(step.key || 'Enter')
+            if (step.selector || step.role || step.text) {
+              await this._resolveLocator(page, step).press(key, { timeout })
+            } else {
+              await page.keyboard.press(key)
+            }
+            results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'hover') {
+            await this._resolveLocator(page, step).hover({ timeout })
+            results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'scroll') {
+            const dx = Number(step.dx) || 0
+            const dy = Number(step.dy) || 400
+            if (step.selector) {
+              await page.locator(step.selector).first().evaluate((el, d) => el.scrollBy(d.dx, d.dy), { dx, dy })
+            } else {
+              await page.mouse.wheel(dx, dy)
+            }
+            results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'wait') {
+            if (step.selector || step.role || step.text) {
+              await this._resolveLocator(page, step).waitFor({ state: step.state || 'visible', timeout })
+            } else {
+              await page.waitForTimeout(clampInt(step.ms, 10, 10000, 300))
+            }
+            results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'box') {
+            const box = await this._resolveLocator(page, step).boundingBox({ timeout })
+            results.push({ index: i, action, ok: true, box, ms: Date.now() - t0 })
+          } else if (action === 'text') {
+            const text = await this._resolveLocator(page, step).innerText({ timeout })
+            results.push({ index: i, action, ok: true, text: text.slice(0, 500), ms: Date.now() - t0 })
+          } else {
+            throw new Error(`Unsupported action: ${action}`)
+          }
+        } catch (err) {
+          results.push({ index: i, action, ok: false, error: err.message, ms: Date.now() - t0 })
+          if (step.stopOnError !== false) break
+        }
+      }
+      this.broadcastState()
+      return {
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        results
+      }
+    })
+  }
+
+  async _capturePng(fullPage, customPath) {
+    const page = await this.ensureStarted()
+    mkdirSync(this.shotsDir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const outPath = customPath ? resolve(customPath) : join(this.shotsDir, `shot-${stamp}.png`)
+    await page.screenshot({ path: outPath, fullPage: !!fullPage })
+    return { path: outPath, url: page.url(), viewport: { ...this.viewport } }
+  }
+
+  async screenshot(opts = {}) {
+    return this._withAiLock('screenshot', async () => {
+      return this._capturePng(!!opts.fullPage, opts.path)
+    })
+  }
+
+  async close() {
+    this.screencastActive = false
+    this.lastFrame = null
+    const ctx = this.context
+    this.context = null
+    this.page = null
+    this.cdp = null
+    if (ctx) {
+      try { await ctx.close() } catch {}
+    }
+    this.broadcastState()
+    return { closed: true }
+  }
+
+  async dispose() {
+    await this.close()
+    this.clients.clear()
+  }
+}

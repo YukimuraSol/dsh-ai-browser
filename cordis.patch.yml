@@ -1,0 +1,10 @@
+# Loader patch for dsh-ai-browser: mounts the host service + client sidebar tab.
+- insert:
+    - id: dsh-ai-browser
+      name: dsh-ai-browser
+      config:
+        executablePath: 'D:\OpenCode\playwright-browsers\chromium-1248\chrome-win64\chrome.exe'
+        playwrightPath: 'D:\cursor编程文件\工作区1相关\工作区1\node_modules\playwright-core'
+        defaultViewportMode: follow
+        screencastQuality: 75
+        maxFps: 15
