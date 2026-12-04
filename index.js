@@ -59,6 +59,25 @@ export function apply(ctx, config = {}) {
     manager.dispose().catch(() => {})
   }, 'dsh-ai-browser: dispose browser manager')
 
+  if (typeof ctx.on === 'function') {
+    const runningAgents = new Set()
+    ctx.on('agent/status', ({ agent, status }) => {
+      const id = agent && (agent.id || agent)
+      if (status === 'running') {
+        if (id) runningAgents.add(id)
+      } else if (status === 'idle') {
+        if (id) runningAgents.delete(id)
+        if (runningAgents.size === 0) manager.hideCursor()
+      }
+    }, { global: true })
+
+    ctx.on('agent/assistant-stream', ({ frame }) => {
+      if (frame && frame.type === 'start' && !manager.aiBusy) {
+        manager.emitThinking()
+      }
+    }, { global: true })
+  }
+
   // Read-only health route
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
