@@ -252,7 +252,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_control',
-    description: 'Manage DSH AI browser global viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — all 3 modes remain switchable even when all sidebars are closed; "follow" degrades to 1440x900 when no sidebar is open), manage this session\'s tabs ("tab_list" | "tab_switch" | "tab_new" | "tab_close"), or close this session\'s browser tabs ("close").',
+    description: 'Manage DSH AI browser global viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — default is "follow"; switch to "desktop" or "mobile" only when specifically needed; all 3 modes remain switchable even when all sidebars are closed, and "follow" degrades to 1440x900 when no sidebar is open), manage this session\'s tabs ("tab_list" | "tab_switch" | "tab_new" | "tab_close"), or close this session\'s browser tabs ("close").',
     timeoutMs: 15000,
     parameters: {
       action: { type: 'string', required: true, description: 'viewport | tab_list | tab_switch | tab_new | tab_close | close' },
@@ -274,7 +274,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_open',
-    description: 'Open or navigate this session\'s tab in the built-in DSH AI browser to a URL (automatically opens the AI browser sidebar for this session). Optionally set viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844, or custom {width, height}).',
+    description: 'Open or navigate this session\'s tab in the built-in DSH AI browser to a URL (automatically opens the AI browser sidebar for this session). Default viewport is "follow" — omit viewport unless you specifically need "desktop" (1440x900) or "mobile" (390x844).',
     timeoutMs: 30000,
     parameters: {
       url: { type: 'string', required: true, description: 'Target URL to open.' },

@@ -16,6 +16,11 @@ window.__ModuleLoader__.load({
     var useState = React.useState;
     var useEffect = React.useEffect;
     var useRef = React.useRef;
+    var TextShimmer = null;
+    try {
+      var prim = require('@deepseek-ai/dsh-client-ui-primitives');
+      if (prim && prim.TextShimmer) TextShimmer = prim.TextShimmer;
+    } catch (e) {}
 
     function buildWsUrl(extraParams) {
       var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -599,7 +604,11 @@ window.__ModuleLoader__.load({
                     h('i', null), h('i', null), h('i', null), h('i', null),
                     cursor.rippleKey > 0 ? h('span', { key: cursor.rippleKey, className: 'dsh-ab-ripple' }) : null
                   ),
-              cursor.label ? h('span', { className: 'dsh-ab-tag' }, h('span', { className: 'dsh-ab-tag-text' }, cursor.label)) : null
+              cursor.label ? h('span', { className: 'dsh-ab-tag' },
+                TextShimmer
+                  ? h(TextShimmer, { active: true }, cursor.label)
+                  : h('span', { className: 'dsh-ab-tag-text' }, cursor.label)
+              ) : null
             ) : null
           )
         )
