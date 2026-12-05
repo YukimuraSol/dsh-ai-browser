@@ -55,6 +55,7 @@ export class BrowserManager {
     this.viewportMode = options.defaultViewportMode || 'follow'
     this.followSize = { width: 960, height: 760 }
     this._hasFollowSize = false
+    this._degradeTimer = null
     this.viewport = this._resolveViewport()
   }
 
@@ -263,11 +264,16 @@ export class BrowserManager {
   }
 
   async _syncAllSessionsViewport() {
+    if (this._degradeTimer) {
+      clearTimeout(this._degradeTimer)
+      this._degradeTimer = null
+    }
     const target = this._resolveViewport()
     const changed = target.width !== this.viewport.width || target.height !== this.viewport.height
     this.viewport = target
     if (changed) {
       for (const s of this.sessions.values()) {
+        s.lastFrame = null
         if (s.activePage && !s.activePage.isClosed()) {
           await s.activePage.setViewportSize(target).catch(() => {})
         }
@@ -276,10 +282,23 @@ export class BrowserManager {
     this.broadcastAllStates()
   }
 
+  _scheduleSidebarViewportSync() {
+    if (this.viewportMode === 'follow' && this.getOpenSidebarCount() === 0) {
+      if (!this._degradeTimer) {
+        this._degradeTimer = setTimeout(() => {
+          this._degradeTimer = null
+          this._syncAllSessionsViewport().catch(() => {})
+        }, 150)
+      }
+      return
+    }
+    this._syncAllSessionsViewport().catch(() => {})
+  }
+
   addClient(sessionId, client) {
     const s = this._getSession(sessionId)
     s.clients.add(client)
-    this._syncAllSessionsViewport().catch(() => {})
+    this._scheduleSidebarViewportSync()
     if (s.lastFrame && client.visible) {
       try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
     }
@@ -289,14 +308,14 @@ export class BrowserManager {
   removeClient(sessionId, client) {
     const s = this._getSession(sessionId)
     s.clients.delete(client)
-    this._syncAllSessionsViewport().catch(() => {})
+    this._scheduleSidebarViewportSync()
     this._syncScreencast(s).catch(() => {})
   }
 
   setClientVisible(sessionId, client, visible) {
     const s = this._getSession(sessionId)
     client.visible = !!visible
-    this._syncAllSessionsViewport().catch(() => {})
+    this._scheduleSidebarViewportSync()
     if (client.visible && s.lastFrame) {
       try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
     }
@@ -888,6 +907,10 @@ export class BrowserManager {
   }
 
   async dispose() {
+    if (this._degradeTimer) {
+      clearTimeout(this._degradeTimer)
+      this._degradeTimer = null
+    }
     for (const sid of Array.from(this.sessions.keys())) {
       await this.closeSession(sid).catch(() => {})
     }

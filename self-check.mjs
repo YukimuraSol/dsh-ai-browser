@@ -85,9 +85,9 @@ async function run() {
     await new Promise((r) => setTimeout(r, 40))
     assert.equal(mgr.viewport.width, 820)
     assert.equal(mgr.viewportMode, 'follow')
-    // L2 also closes -> mode stays 'follow', effective size degrades to 1440x900
+    // L2 also closes -> mode stays 'follow', effective size degrades to 1440x900 (after 150ms debounce)
     mgr.setClientVisible('sessionB', clientB, false)
-    await new Promise((r) => setTimeout(r, 40))
+    await new Promise((r) => setTimeout(r, 220))
     assert.equal(mgr.viewportMode, 'follow')
     assert.equal(mgr.viewport.width, 1440)
     assert.equal(mgr.viewport.height, 900)
