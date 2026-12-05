@@ -45,15 +45,16 @@ export class BrowserManager {
     this.context = null
     this._launchPromise = null
     this._claimedPages = new WeakSet()
+    this._nextPageSeq = 1
 
     /** @type {Map<string, any>} */
     this.sessions = new Map()
     /** @type {Set<{ send: (obj: any) => void }>} */
     this.controlClients = new Set()
-    /** @type {Set<string>} */
-    this._pendingAutoOpens = new Set()
+    /** @type {Map<string, any>} */
+    this._pendingControlEvents = new Map()
 
-    // Single global viewport state shared across all sessions
+    // Single global viewport state shared across all sessions and tabs
     this.viewportMode = options.defaultViewportMode || 'follow'
     this.followSize = { width: 960, height: 760 }
     this._hasFollowSize = false
@@ -67,39 +68,75 @@ export class BrowserManager {
     if (!s) {
       s = {
         id: sid,
-        pages: [],
-        activePage: null,
-        cdp: null,
-        screencastActive: false,
-        _lastFrameAt: 0,
-        lastFrame: null,
-        clients: new Set(),
+        /** @type {any[]} */
+        tabStates: [],
+        activePageId: null,
         aiBusy: false,
         aiAction: '',
         humanTakeover: false,
         agentRunning: false,
         aiCursor: { visible: false, x: 0, y: 0, label: '', mode: 'thinking', at: 0 },
         _lastPointerAt: 0,
-        _thinkingTimer: null,
-        _suspendTimer: null,
-        _startPromise: null,
-        savedUrl: '',
-        sidebarOpen: false
+        _thinkingTimer: null
       }
       this.sessions.set(sid, s)
     }
     return s
   }
 
-  _alivePages(s) {
-    s.pages = s.pages.filter((p) => p && !p.isClosed())
-    return s.pages
+  _newTabState(s, pageId) {
+    const id = pageId || `p${this._nextPageSeq++}`
+    const ts = {
+      pageId: id,
+      page: null,
+      cdp: null,
+      screencastActive: false,
+      _lastFrameAt: 0,
+      lastFrame: null,
+      clients: new Set(),
+      sidebarOpen: false,
+      savedUrl: '',
+      _suspendTimer: null,
+      _startPromise: null
+    }
+    s.tabStates.push(ts)
+    return ts
+  }
+
+  _getTabState(s, pageId) {
+    if (!pageId) return null
+    return s.tabStates.find((t) => t.pageId === pageId) || null
+  }
+
+  _getActiveTabState(s) {
+    if (s.activePageId) {
+      const found = this._getTabState(s, s.activePageId)
+      if (found) return found
+    }
+    if (s.tabStates.length > 0) {
+      s.activePageId = s.tabStates[0].pageId
+      return s.tabStates[0]
+    }
+    return null
+  }
+
+  _hasVisibleClient(ts) {
+    for (const c of ts.clients) {
+      if (c.visible) return true
+    }
+    return false
+  }
+
+  _isPageAlive(ts) {
+    return !!(this.context && ts && ts.page && !ts.page.isClosed())
   }
 
   getOpenSidebarCount() {
     let count = 0
     for (const s of this.sessions.values()) {
-      if (s.sidebarOpen || this._hasVisibleClient(s)) count++
+      for (const ts of s.tabStates) {
+        if (ts.sidebarOpen || this._hasVisibleClient(ts)) count++
+      }
     }
     return count
   }
@@ -108,7 +145,6 @@ export class BrowserManager {
     if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
     if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
     if (this.viewportMode === 'custom') return { ...this.viewport }
-    // follow mode: keep viewportMode === 'follow', degrade effective size to desktop when 0 sidebars are open
     if (this.getOpenSidebarCount() === 0) {
       return { ...VIEWPORT_PRESETS.desktop }
     }
@@ -118,26 +154,29 @@ export class BrowserManager {
     }
   }
 
-  getState(sessionId = '__default__') {
+  getState(sessionId = '__default__', pageId = null) {
     const s = this._getSession(sessionId)
-    const pages = this._alivePages(s)
+    const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getActiveTabState(s)
     let url = 'about:blank'
     try {
-      if (s.activePage && !s.activePage.isClosed()) {
-        url = s.activePage.url() || 'about:blank'
-      } else if (s.savedUrl) {
-        url = s.savedUrl
+      if (this._isPageAlive(ts)) {
+        url = ts.page.url() || 'about:blank'
+      } else if (ts && ts.savedUrl) {
+        url = ts.savedUrl
       }
     } catch {}
     const openSidebarCount = this.getOpenSidebarCount()
+    const activeIndex = ts ? Math.max(0, s.tabStates.indexOf(ts)) : 0
     return {
       sessionId: s.id,
-      running: !!(this.context && s.activePage && !s.activePage.isClosed()),
-      suspended: !!(s.savedUrl && (!s.activePage || s.activePage.isClosed())),
+      pageId: ts ? ts.pageId : null,
+      activePageId: s.activePageId,
+      running: this._isPageAlive(ts),
+      suspended: !!(ts && ts.savedUrl && !this._isPageAlive(ts)),
       url,
       title: '',
-      tabCount: pages.length,
-      activeTabIndex: s.activePage ? Math.max(0, pages.indexOf(s.activePage)) : 0,
+      tabCount: s.tabStates.length,
+      activeTabIndex: activeIndex,
       viewportMode: this.viewportMode,
       viewport: { ...this.viewport },
       degradedToDesktop: this.viewportMode === 'follow' && openSidebarCount === 0,
@@ -147,54 +186,77 @@ export class BrowserManager {
       aiAction: s.aiAction,
       humanTakeover: s.humanTakeover,
       agentRunning: s.agentRunning,
-      sidebarVisible: Array.from(s.clients).some((c) => c.visible),
-      clients: s.clients.size
+      sidebarVisible: ts ? this._hasVisibleClient(ts) : false,
+      clients: ts ? ts.clients.size : 0
     }
   }
 
   async getStatus(sessionId = '__default__') {
     const s = this._getSession(sessionId)
-    const st = this.getState(sessionId)
-    if (s.activePage && !s.activePage.isClosed()) {
-      st.title = await s.activePage.title().catch(() => '')
+    const activeTs = this._getActiveTabState(s)
+    const st = this.getState(sessionId, activeTs ? activeTs.pageId : null)
+    if (this._isPageAlive(activeTs)) {
+      st.title = await activeTs.page.title().catch(() => '')
     }
-    const pages = this._alivePages(s)
-    st.tabs = await Promise.all(pages.map(async (p, idx) => ({
+    st.tabs = await Promise.all(s.tabStates.map(async (ts, idx) => ({
       index: idx,
-      active: p === s.activePage,
-      url: p.url() || 'about:blank',
-      title: await p.title().catch(() => '')
+      pageId: ts.pageId,
+      active: ts.pageId === s.activePageId,
+      running: this._isPageAlive(ts),
+      url: this._isPageAlive(ts) ? (ts.page.url() || 'about:blank') : (ts.savedUrl || 'about:blank'),
+      title: this._isPageAlive(ts) ? await ts.page.title().catch(() => '') : ''
     })))
-    if (s.activePage && !s.activePage.isClosed() && s.agentRunning) {
+    if (this._isPageAlive(activeTs) && s.agentRunning) {
       this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_status · 检查状态', false, false, 'pointer').catch(() => {})
     }
     return st
   }
 
-  broadcastSession(sessionId, payload) {
-    const s = this._getSession(sessionId)
-    for (const c of s.clients) {
+  _broadcastTab(ts, payload) {
+    if (!ts) return
+    for (const c of ts.clients) {
       try { c.send(payload) } catch {}
     }
   }
 
-  broadcastState(sessionId) {
-    this.broadcastSession(sessionId, { type: 'state', ...this.getState(sessionId) })
+  broadcastTabState(s, ts) {
+    if (!ts) return
+    this._broadcastTab(ts, { type: 'state', ...this.getState(s.id, ts.pageId) })
+  }
+
+  broadcastSessionStates(sessionId) {
+    const s = this._getSession(sessionId)
+    for (const ts of s.tabStates) {
+      this.broadcastTabState(s, ts)
+    }
   }
 
   broadcastAllStates() {
     for (const sid of this.sessions.keys()) {
-      this.broadcastState(sid)
+      this.broadcastSessionStates(sid)
+    }
+  }
+
+  _sendControl(payload) {
+    if (this.controlClients.size === 0) {
+      if (payload && payload.sessionId && payload.pageId) {
+        const key = `${payload.sessionId}::${payload.pageId}`
+        this._pendingControlEvents.set(key, payload)
+      }
+      return
+    }
+    for (const c of this.controlClients) {
+      try { c.send(payload) } catch {}
     }
   }
 
   addControlClient(client) {
     this.controlClients.add(client)
-    if (this._pendingAutoOpens.size > 0) {
-      for (const sid of this._pendingAutoOpens) {
-        try { client.send({ type: 'auto-open', sessionId: sid }) } catch {}
+    if (this._pendingControlEvents.size > 0) {
+      for (const ev of this._pendingControlEvents.values()) {
+        try { client.send(ev) } catch {}
       }
-      this._pendingAutoOpens.clear()
+      this._pendingControlEvents.clear()
     }
   }
 
@@ -202,29 +264,43 @@ export class BrowserManager {
     this.controlClients.delete(client)
   }
 
-  notifyAutoOpen(sessionId) {
+  notifyAutoOpen(sessionId, pageId) {
     const sid = String(sessionId || '__default__')
     if (!sid || sid === '__default__') return
     const s = this._getSession(sid)
-    if (!s.sidebarOpen) {
-      s.sidebarOpen = true
+    const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getActiveTabState(s) || this._newTabState(s, pageId)
+    if (!s.activePageId) s.activePageId = ts.pageId
+    if (!ts.sidebarOpen) {
+      ts.sidebarOpen = true
       this._scheduleSidebarViewportSync()
     }
-    if (this.controlClients.size === 0) {
-      this._pendingAutoOpens.add(sid)
-      return
-    }
-    for (const c of this.controlClients) {
-      try { c.send({ type: 'auto-open', sessionId: sid }) } catch {}
-    }
+    this._sendControl({ type: 'auto-open', sessionId: sid, pageId: ts.pageId })
   }
 
-  setSidebarClosed(sessionId) {
+  notifyFocusTab(sessionId, pageId) {
+    const sid = String(sessionId || '__default__')
+    if (!sid || sid === '__default__' || !pageId) return
+    this._sendControl({ type: 'focus-tab', sessionId: sid, pageId })
+  }
+
+  notifyCloseTab(sessionId, pageId) {
+    const sid = String(sessionId || '__default__')
+    if (!sid || sid === '__default__' || !pageId) return
+    this._sendControl({ type: 'close-tab', sessionId: sid, pageId })
+  }
+
+  async setSidebarClosed(sessionId, pageId) {
     const sid = String(sessionId || '__default__')
     const s = this._getSession(sid)
-    if (!s.sidebarOpen) return
-    s.sidebarOpen = false
-    this._scheduleSuspendCheck(sid)
+    const ts = pageId ? this._getTabState(s, pageId) : this._getActiveTabState(s)
+    if (!ts) return
+    ts.sidebarOpen = false
+    if (ts.clients.size === 0) {
+      // Tab was closed from sidebar: close its underlying page if multiple or idle
+      await this._closeTabState(s, ts, false)
+    } else {
+      this._scheduleSuspendCheck(s, ts)
+    }
     this._scheduleSidebarViewportSync()
   }
 
@@ -236,13 +312,17 @@ export class BrowserManager {
     if (!next) {
       this.hideCursor(sessionId)
     }
-    this._scheduleSuspendCheck(sessionId)
-    this.broadcastState(sessionId)
+    for (const ts of s.tabStates) {
+      this._scheduleSuspendCheck(s, ts)
+    }
+    this.broadcastSessionStates(sessionId)
   }
 
   async emitCursor(sessionId, x, y, label, ripple = false, glideWait = false, mode = 'pointer') {
     const s = this._getSession(sessionId)
     if (!s.agentRunning || s.humanTakeover) return
+    const ts = this._getActiveTabState(s)
+    if (!ts) return
     const prevX = s.aiCursor.x
     const prevY = s.aiCursor.y
     const cx = clampInt(x, 0, this.viewport.width, Math.round(this.viewport.width / 2))
@@ -256,9 +336,9 @@ export class BrowserManager {
       }
     }
     s.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), mode, at: Date.now() }
-    this.broadcastSession(sessionId, { type: 'cursor', visible: true, x: cx, y: cy, label: s.aiCursor.label, mode, ripple: !!ripple })
-    if (glideWait && dist > 14 && s.activePage && !s.activePage.isClosed()) {
-      await s.activePage.waitForTimeout(220)
+    this._broadcastTab(ts, { type: 'cursor', pageId: ts.pageId, visible: true, x: cx, y: cy, label: s.aiCursor.label, mode, ripple: !!ripple })
+    if (glideWait && dist > 14 && this._isPageAlive(ts)) {
+      await ts.page.waitForTimeout(220)
     }
   }
 
@@ -271,13 +351,16 @@ export class BrowserManager {
     if (!s.aiCursor.visible) return
     s.aiCursor.visible = false
     s.aiCursor.label = ''
-    this.broadcastSession(sessionId, { type: 'cursor', visible: false, x: s.aiCursor.x, y: s.aiCursor.y, label: '', mode: 'thinking', ripple: false })
+    for (const ts of s.tabStates) {
+      this._broadcastTab(ts, { type: 'cursor', visible: false, x: s.aiCursor.x, y: s.aiCursor.y, label: '', mode: 'thinking', ripple: false })
+    }
   }
 
   emitReasoning(sessionId) {
     const s = this._getSession(sessionId)
     if (!s.agentRunning || s.aiBusy || s.humanTakeover) return
-    if (!s.activePage || s.activePage.isClosed()) return
+    const ts = this._getActiveTabState(s)
+    if (!this._isPageAlive(ts)) return
     const elapsed = Date.now() - s._lastPointerAt
     if (elapsed < 650) {
       if (!s._thinkingTimer) {
@@ -291,7 +374,7 @@ export class BrowserManager {
     const x = s.aiCursor.x || Math.round(this.viewport.width / 2)
     const y = s.aiCursor.y || 90
     s.aiCursor = { visible: true, x, y, label: 'Thinking...', mode: 'thinking', at: Date.now() }
-    this.broadcastSession(sessionId, { type: 'cursor', visible: true, x, y, label: 'Thinking...', mode: 'thinking', ripple: false })
+    this._broadcastTab(ts, { type: 'cursor', pageId: ts.pageId, visible: true, x, y, label: 'Thinking...', mode: 'thinking', ripple: false })
   }
 
   async _syncAllSessionsViewport() {
@@ -304,9 +387,11 @@ export class BrowserManager {
     this.viewport = target
     if (changed) {
       for (const s of this.sessions.values()) {
-        s.lastFrame = null
-        if (s.activePage && !s.activePage.isClosed()) {
-          await s.activePage.setViewportSize(target).catch(() => {})
+        for (const ts of s.tabStates) {
+          ts.lastFrame = null
+          if (this._isPageAlive(ts)) {
+            await ts.page.setViewportSize(target).catch(() => {})
+          }
         }
       }
     }
@@ -326,96 +411,106 @@ export class BrowserManager {
     this._syncAllSessionsViewport().catch(() => {})
   }
 
-  addClient(sessionId, client) {
+  /**
+   * Bind a WebSocket sidebar tab client to a specific pageId (or allocate a free/new tabState).
+   * Returns the bound pageId.
+   */
+  addClient(sessionId, pageId, client) {
     const s = this._getSession(sessionId)
-    s.clients.add(client)
-    if (client.visible) s.sidebarOpen = true
-    this._scheduleSuspendCheck(sessionId)
-    this._scheduleSidebarViewportSync()
-    if (s.lastFrame && client.visible) {
-      try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
+    let ts = pageId ? this._getTabState(s, pageId) : null
+    if (!ts) {
+      // Reuse an unbound tabState if one exists (e.g. first manual open), otherwise mint a new tabState
+      ts = s.tabStates.find((t) => t.clients.size === 0 && !t.sidebarOpen)
+        || (pageId ? this._newTabState(s, pageId) : this._newTabState(s))
     }
-    this._syncScreencast(s).catch(() => {})
+    if (!s.activePageId) s.activePageId = ts.pageId
+    client.pageId = ts.pageId
+    ts.clients.add(client)
+    if (client.visible) ts.sidebarOpen = true
+    this._scheduleSuspendCheck(s, ts)
+    this._scheduleSidebarViewportSync()
+    if (ts.lastFrame && client.visible) {
+      try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
+    }
+    this._syncScreencast(ts).catch(() => {})
+    return ts.pageId
   }
 
   removeClient(sessionId, client) {
     const s = this._getSession(sessionId)
-    s.clients.delete(client)
-    this._scheduleSuspendCheck(sessionId)
+    const ts = this._getTabState(s, client.pageId)
+    if (!ts) return
+    ts.clients.delete(client)
+    this._scheduleSuspendCheck(s, ts)
     this._scheduleSidebarViewportSync()
-    this._syncScreencast(s).catch(() => {})
+    this._syncScreencast(ts).catch(() => {})
   }
 
   setClientVisible(sessionId, client, visible) {
     const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, client.pageId)
+    if (!ts) return
     client.visible = !!visible
-    if (client.visible) s.sidebarOpen = true
-    this._scheduleSuspendCheck(sessionId)
+    if (client.visible) ts.sidebarOpen = true
+    this._scheduleSuspendCheck(s, ts)
     this._scheduleSidebarViewportSync()
-    if (client.visible && s.lastFrame) {
-      try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
+    if (client.visible && ts.lastFrame) {
+      try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
     }
-    this._syncScreencast(s).catch(() => {})
+    this._syncScreencast(ts).catch(() => {})
   }
 
-  _scheduleSuspendCheck(sessionId) {
-    const s = this._getSession(sessionId)
-    if (s.agentRunning || s.aiBusy || this._hasVisibleClient(s)) {
-      if (s._suspendTimer) {
-        clearTimeout(s._suspendTimer)
-        s._suspendTimer = null
+  _scheduleSuspendCheck(s, ts) {
+    if (!ts) return
+    if (s.agentRunning || s.aiBusy || this._hasVisibleClient(ts)) {
+      if (ts._suspendTimer) {
+        clearTimeout(ts._suspendTimer)
+        ts._suspendTimer = null
       }
       return
     }
-    if (this._alivePages(s).length === 0) return
-    if (!s._suspendTimer) {
-      s._suspendTimer = setTimeout(() => {
-        s._suspendTimer = null
-        this._suspendSession(sessionId).catch(() => {})
+    if (!this._isPageAlive(ts)) return
+    if (!ts._suspendTimer) {
+      ts._suspendTimer = setTimeout(() => {
+        ts._suspendTimer = null
+        this._suspendTab(s.id, ts.pageId).catch(() => {})
       }, 3000)
     }
   }
 
-  async _suspendSession(sessionId) {
+  async _suspendTab(sessionId, pageId) {
     const s = this._getSession(sessionId)
-    if (s.agentRunning || s.aiBusy || this._hasVisibleClient(s)) return
-    if (s.activePage && !s.activePage.isClosed()) {
+    const ts = this._getTabState(s, pageId)
+    if (!ts || s.agentRunning || s.aiBusy || this._hasVisibleClient(ts)) return
+    if (this._isPageAlive(ts)) {
       try {
-        const cur = s.activePage.url()
-        if (cur && cur !== 'about:blank') s.savedUrl = cur
+        const cur = ts.page.url()
+        if (cur && cur !== 'about:blank') ts.savedUrl = cur
       } catch {}
     }
-    s.screencastActive = false
-    s.lastFrame = null
-    const toClose = [...s.pages]
-    s.pages = []
-    s.activePage = null
-    s.cdp = null
-    for (const p of toClose) {
-      if (p && !p.isClosed()) {
-        try { await p.close() } catch {}
+    ts.screencastActive = false
+    ts.lastFrame = null
+    const p = ts.page
+    ts.page = null
+    ts.cdp = null
+    if (p && !p.isClosed()) {
+      try { await p.close() } catch {}
+    }
+    this.broadcastTabState(s, ts)
+    this._maybeCloseEmptyContext().catch(() => {})
+  }
+
+  async _maybeCloseEmptyContext() {
+    for (const s of this.sessions.values()) {
+      for (const ts of s.tabStates) {
+        if (this._isPageAlive(ts)) return
       }
     }
-    this.broadcastState(sessionId)
-    let anyAlive = false
-    for (const entry of this.sessions.values()) {
-      if (this._alivePages(entry).length > 0) {
-        anyAlive = true
-        break
-      }
-    }
-    if (!anyAlive && this.context) {
+    if (this.context) {
       const ctx = this.context
       this.context = null
       try { await ctx.close() } catch {}
     }
-  }
-
-  _hasVisibleClient(s) {
-    for (const c of s.clients) {
-      if (c.visible) return true
-    }
-    return false
   }
 
   async _ensureContext() {
@@ -452,78 +547,72 @@ export class BrowserManager {
 
   async ensureStarted(sessionId = '__default__', opts = {}) {
     const s = this._getSession(sessionId)
-    if (s._suspendTimer) {
-      clearTimeout(s._suspendTimer)
-      s._suspendTimer = null
+    const ts = (opts.pageId ? this._getTabState(s, opts.pageId) : null)
+      || this._getActiveTabState(s)
+      || this._newTabState(s, opts.pageId)
+    if (!s.activePageId && !opts.fromUi) s.activePageId = ts.pageId
+    if (ts._suspendTimer) {
+      clearTimeout(ts._suspendTimer)
+      ts._suspendTimer = null
     }
-    if (this.context && s.activePage && !s.activePage.isClosed()) {
-      return s.activePage
+    if (this._isPageAlive(ts)) {
+      return ts.page
     }
-    if (s._startPromise) return s._startPromise
-    s._startPromise = (async () => {
+    if (ts._startPromise) return ts._startPromise
+    ts._startPromise = (async () => {
       const ctx = await this._ensureContext()
-      const existing = this._alivePages(s)
-      if (existing.length > 0) {
-        const p = existing[existing.length - 1]
-        await this._attachPage(s, p)
-        return p
-      }
       const unclaimed = ctx.pages().find((p) => !p.isClosed() && !this._claimedPages.has(p))
       const page = unclaimed || await ctx.newPage()
       this._claimedPages.add(page)
-      s.pages.push(page)
-      await this._attachPage(s, page)
-      if (!opts.skipRestoreUrl && s.savedUrl && s.savedUrl !== 'about:blank') {
-        await page.goto(s.savedUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
+      ts.page = page
+      await this._attachPage(s, ts, page)
+      if (!opts.skipRestoreUrl && ts.savedUrl && ts.savedUrl !== 'about:blank') {
+        await page.goto(ts.savedUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
       }
       return page
     })().finally(() => {
-      s._startPromise = null
+      ts._startPromise = null
     })
-    return s._startPromise
+    return ts._startPromise
   }
 
-  _setupPageListeners(s, p) {
+  _setupPageListeners(s, ts, p) {
     p.on('framenavigated', (frame) => {
-      if (p === s.activePage && frame === p.mainFrame()) this.broadcastState(s.id)
+      if (p === ts.page && frame === p.mainFrame()) this.broadcastTabState(s, ts)
     })
     p.on('load', () => {
-      if (p === s.activePage) this.broadcastState(s.id)
+      if (p === ts.page) this.broadcastTabState(s, ts)
     })
     p.on('popup', async (popupPage) => {
       try {
         this._claimedPages.add(popupPage)
-        s.pages.push(popupPage)
-        await this._attachPage(s, popupPage)
+        const childTs = this._newTabState(s)
+        childTs.page = popupPage
+        childTs.sidebarOpen = true
+        s.activePageId = childTs.pageId
+        await this._attachPage(s, childTs, popupPage)
+        this.notifyAutoOpen(s.id, childTs.pageId)
       } catch {}
     })
     p.on('close', () => {
-      const rest = this._alivePages(s)
-      if (p !== s.activePage) {
-        this.broadcastState(s.id)
-        return
-      }
-      if (rest.length > 0) {
-        this._attachPage(s, rest[rest.length - 1]).catch(() => {})
-      } else {
-        s.activePage = null
-        s.cdp = null
-        s.screencastActive = false
-        this.broadcastState(s.id)
-      }
+      if (p !== ts.page) return
+      ts.page = null
+      ts.cdp = null
+      ts.screencastActive = false
+      this.broadcastTabState(s, ts)
     })
   }
 
-  async _attachPage(s, p) {
+  async _attachPage(s, ts, p) {
     if (!p || p.isClosed()) return
-    if (s.cdp && s.screencastActive) {
-      s.screencastActive = false
-      try { await s.cdp.send('Page.stopScreencast') } catch {}
+    if (ts.cdp && ts.screencastActive) {
+      ts.screencastActive = false
+      try { await ts.cdp.send('Page.stopScreencast') } catch {}
     }
-    s.activePage = p
+    ts.page = p
     if (!p.__dshListenersAttached) {
       p.__dshListenersAttached = true
-      this._setupPageListeners(s, p)
+      this._setupPageListeners(s, ts, p)
     }
     const targetVp = this._resolveViewport()
     this.viewport = targetVp
@@ -531,23 +620,23 @@ export class BrowserManager {
     if (!curVp || curVp.width !== targetVp.width || curVp.height !== targetVp.height) {
       await p.setViewportSize(targetVp).catch(() => {})
     }
-    s.cdp = await this.context.newCDPSession(p)
-    s.cdp.on('Page.screencastFrame', async (ev) => {
+    ts.cdp = await this.context.newCDPSession(p)
+    ts.cdp.on('Page.screencastFrame', async (ev) => {
       try {
-        await s.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
+        await ts.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
       } catch {}
       const now = Date.now()
       const minGap = Math.floor(1000 / this.maxFps)
-      if (now - s._lastFrameAt < minGap) return
-      s._lastFrameAt = now
+      if (now - ts._lastFrameAt < minGap) return
+      ts._lastFrameAt = now
       const meta = {
         width: ev.metadata?.deviceWidth || this.viewport.width,
         height: ev.metadata?.deviceHeight || this.viewport.height,
         timestamp: ev.metadata?.timestamp || now / 1000
       }
       const buf = Buffer.from(ev.data, 'base64')
-      s.lastFrame = { data: ev.data, buf, meta }
-      for (const c of s.clients) {
+      ts.lastFrame = { data: ev.data, buf, meta }
+      for (const c of ts.clients) {
         if (!c.visible) continue
         try {
           if (typeof c.sendBinary === 'function') {
@@ -559,17 +648,17 @@ export class BrowserManager {
       }
     })
 
-    this.broadcastState(s.id)
-    await this._syncScreencast(s)
+    this.broadcastTabState(s, ts)
+    await this._syncScreencast(ts)
   }
 
-  async _syncScreencast(s) {
-    if (!s.cdp || !s.activePage || s.activePage.isClosed()) return
-    const want = this._hasVisibleClient(s)
-    if (want && !s.screencastActive) {
-      s.screencastActive = true
+  async _syncScreencast(ts) {
+    if (!ts || !ts.cdp || !this._isPageAlive(ts)) return
+    const want = this._hasVisibleClient(ts)
+    if (want && !ts.screencastActive) {
+      ts.screencastActive = true
       try {
-        await s.cdp.send('Page.startScreencast', {
+        await ts.cdp.send('Page.startScreencast', {
           format: 'jpeg',
           quality: this.screencastQuality,
           maxWidth: 1600,
@@ -577,49 +666,82 @@ export class BrowserManager {
           everyNthFrame: 1
         })
       } catch {
-        s.screencastActive = false
+        ts.screencastActive = false
       }
-    } else if (!want && s.screencastActive) {
-      s.screencastActive = false
-      try { await s.cdp.send('Page.stopScreencast') } catch {}
+    } else if (!want && ts.screencastActive) {
+      ts.screencastActive = false
+      try { await ts.cdp.send('Page.stopScreencast') } catch {}
     }
+  }
+
+  async _closeTabState(s, ts, notifyUi = true) {
+    if (!ts) return
+    if (ts._suspendTimer) {
+      clearTimeout(ts._suspendTimer)
+      ts._suspendTimer = null
+    }
+    ts.savedUrl = ''
+    ts.sidebarOpen = false
+    ts.screencastActive = false
+    ts.lastFrame = null
+    const p = ts.page
+    ts.page = null
+    ts.cdp = null
+    if (p && !p.isClosed()) {
+      try { await p.close() } catch {}
+    }
+    const idx = s.tabStates.indexOf(ts)
+    if (idx !== -1) s.tabStates.splice(idx, 1)
+    if (s.activePageId === ts.pageId) {
+      s.activePageId = s.tabStates.length > 0 ? s.tabStates[Math.max(0, idx - 1)].pageId : null
+    }
+    if (notifyUi) this.notifyCloseTab(s.id, ts.pageId)
+    this.broadcastSessionStates(s.id)
+    await this._maybeCloseEmptyContext()
   }
 
   async manageTabs(sessionId, action, index) {
     const s = this._getSession(sessionId)
     await this.ensureStarted(sessionId)
-    const pages = this._alivePages(s)
     if (action === 'list') {
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_list', false, false, 'pointer')
       return this.getStatus(sessionId)
     }
     if (action === 'new') {
-      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_new', false, false, 'pointer')
-      const np = await this.context.newPage()
+      const ctx = await this._ensureContext()
+      const ts = this._newTabState(s)
+      ts.sidebarOpen = true
+      s.activePageId = ts.pageId
+      const np = await ctx.newPage()
       this._claimedPages.add(np)
-      s.pages.push(np)
-      await this._attachPage(s, np)
+      ts.page = np
+      await this._attachPage(s, ts, np)
+      this.notifyAutoOpen(sessionId, ts.pageId)
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_new', false, false, 'pointer')
       return this.getStatus(sessionId)
     }
     if (action === 'switch') {
-      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · tab_switch #${index}`, false, false, 'pointer')
-      const idx = clampInt(index, 0, Math.max(0, pages.length - 1), 0)
-      const target = pages[idx]
+      const idx = clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
+      const target = s.tabStates[idx]
       if (!target) throw new Error(`Tab index ${index} not found`)
-      await target.bringToFront().catch(() => {})
-      await this._attachPage(s, target)
+      s.activePageId = target.pageId
+      await this.ensureStarted(sessionId, { pageId: target.pageId })
+      this.notifyFocusTab(sessionId, target.pageId)
+      this.broadcastSessionStates(sessionId)
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · tab_switch #${idx}`, false, false, 'pointer')
       return this.getStatus(sessionId)
     }
     if (action === 'close') {
-      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
-      const idx = index == null ? pages.indexOf(s.activePage) : clampInt(index, 0, Math.max(0, pages.length - 1), 0)
-      const target = pages[idx]
+      const idx = index == null ? s.tabStates.findIndex((t) => t.pageId === s.activePageId) : clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
+      const target = s.tabStates[idx]
       if (!target) throw new Error(`Tab index ${index} not found`)
-      if (pages.length <= 1) {
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
+      if (s.tabStates.length <= 1) {
         await this.closeSession(sessionId)
         return { closed: true, tabs: [] }
       }
-      await target.close()
+      await this._closeTabState(s, target, true)
+      if (s.activePageId) this.notifyFocusTab(sessionId, s.activePageId)
       return this.getStatus(sessionId)
     }
     throw new Error(`Unsupported tab action: ${action}`)
@@ -652,6 +774,7 @@ export class BrowserManager {
 
   async manageControl(sessionId, action, opts = {}) {
     const s = this._getSession(sessionId)
+    const activeTs = this._getActiveTabState(s)
     const act = String(action || '').trim()
     if (act === 'close') {
       return this.closeSession(sessionId)
@@ -661,7 +784,7 @@ export class BrowserManager {
       const customSize = (opts.width && opts.height) ? { width: opts.width, height: opts.height } : null
       const mode = customSize ? 'custom' : vp
       if (!mode) throw new Error('viewport ("follow" | "desktop" | "mobile") or width/height is required')
-      if (s.activePage && !s.activePage.isClosed()) {
+      if (this._isPageAlive(activeTs)) {
         await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · 视图 ${mode}`, false, false, 'pointer')
       }
       const res = await this.setViewportMode(mode, customSize)
@@ -687,19 +810,20 @@ export class BrowserManager {
     const s = this._getSession(sessionId)
     s.humanTakeover = !!flag
     if (s.humanTakeover) this.hideCursor(sessionId)
-    this.broadcastState(sessionId)
+    this.broadcastSessionStates(sessionId)
   }
 
-  async handleInput(sessionId, msg) {
+  async handleInput(sessionId, pageId, msg) {
     const s = this._getSession(sessionId)
     if (!s.humanTakeover) return
-    const page = await this.ensureStarted(sessionId)
-    if (!s.cdp || page.isClosed()) return
+    const page = await this.ensureStarted(sessionId, { pageId, fromUi: true })
+    const ts = this._getTabState(s, pageId) || this._getActiveTabState(s)
+    if (!ts || !ts.cdp || page.isClosed()) return
     const kind = msg.kind
     if (kind === 'mouse') {
       const x = clampInt(msg.x, 0, this.viewport.width, 0)
       const y = clampInt(msg.y, 0, this.viewport.height, 0)
-      await s.cdp.send('Input.dispatchMouseEvent', {
+      await ts.cdp.send('Input.dispatchMouseEvent', {
         type: msg.eventType,
         x,
         y,
@@ -710,7 +834,7 @@ export class BrowserManager {
     } else if (kind === 'wheel') {
       const x = clampInt(msg.x, 0, this.viewport.width, 0)
       const y = clampInt(msg.y, 0, this.viewport.height, 0)
-      await s.cdp.send('Input.dispatchMouseEvent', {
+      await ts.cdp.send('Input.dispatchMouseEvent', {
         type: 'mouseWheel',
         x,
         y,
@@ -719,7 +843,7 @@ export class BrowserManager {
         modifiers: msg.modifiers || 0
       })
     } else if (kind === 'key') {
-      await s.cdp.send('Input.dispatchKeyEvent', {
+      await ts.cdp.send('Input.dispatchKeyEvent', {
         type: msg.eventType,
         key: msg.key || '',
         code: msg.code || '',
@@ -728,7 +852,7 @@ export class BrowserManager {
         modifiers: msg.modifiers || 0
       })
     } else if (kind === 'insertText' && typeof msg.text === 'string' && msg.text.length > 0) {
-      await s.cdp.send('Input.insertText', { text: msg.text })
+      await ts.cdp.send('Input.insertText', { text: msg.text })
     }
   }
 
@@ -739,13 +863,16 @@ export class BrowserManager {
     }
     s.aiBusy = true
     s.aiAction = label
-    this.broadcastState(sessionId)
+    this.broadcastSessionStates(sessionId)
     try {
       return await fn(s)
     } finally {
       s.aiBusy = false
       s.aiAction = ''
-      this.broadcastState(sessionId)
+      for (const ts of s.tabStates) {
+        this._scheduleSuspendCheck(s, ts)
+      }
+      this.broadcastSessionStates(sessionId)
     }
   }
 
@@ -758,39 +885,52 @@ export class BrowserManager {
           await this.setViewportMode('custom', opts.viewport)
         }
       }
-      const page = await this.ensureStarted(sessionId, { skipRestoreUrl: true })
-      if (!opts.fromUi) {
-        this.notifyAutoOpen(sessionId)
+      const page = await this.ensureStarted(sessionId, {
+        pageId: opts.pageId,
+        skipRestoreUrl: true,
+        fromUi: !!opts.fromUi
+      })
+      const ts = (opts.pageId ? this._getTabState(s, opts.pageId) : null) || this._getActiveTabState(s)
+      if (!opts.fromUi && ts) {
+        this.notifyAutoOpen(sessionId, ts.pageId)
       }
       let targetUrl = String(url || '').trim()
       if (!targetUrl) throw new Error('url is required')
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) targetUrl = 'https://' + targetUrl
-      await this.emitCursor(sessionId, this.viewport.width * 0.5, 42, `browser_open · ${targetUrl.slice(0, 24)}`, false, true, 'pointer')
+      if (!opts.fromUi) {
+        await this.emitCursor(sessionId, this.viewport.width * 0.5, 42, `browser_open · ${targetUrl.slice(0, 24)}`, false, true, 'pointer')
+      }
       const waitUntil = opts.waitUntil || 'domcontentloaded'
       const timeout = clampInt(opts.timeoutMs, 1000, 60000, 20000)
       const resp = await page.goto(targetUrl, { waitUntil, timeout })
-      this.broadcastState(sessionId)
+      if (ts) {
+        ts.savedUrl = page.url() || targetUrl
+        this.broadcastTabState(s, ts)
+      }
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
         status: resp ? resp.status() : null,
+        pageId: ts ? ts.pageId : null,
         viewport: { ...this.viewport, mode: this.viewportMode }
       }
     })
   }
 
-  async navigateNav(sessionId, action) {
-    const page = await this.ensureStarted(sessionId)
+  async navigateNav(sessionId, pageId, action) {
+    const s = this._getSession(sessionId)
+    const page = await this.ensureStarted(sessionId, { pageId, fromUi: true })
     if (action === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'forward') await page.goForward({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
-    this.broadcastState(sessionId)
+    const ts = this._getTabState(s, pageId) || this._getActiveTabState(s)
+    if (ts) this.broadcastTabState(s, ts)
     return { url: page.url(), title: await page.title().catch(() => '') }
   }
 
   async snapshot(sessionId, opts = {}) {
     return this._withAiLock(sessionId, 'snapshot', async (s) => {
-      const page = await this.ensureStarted(sessionId, { skipRestoreUrl: true })
+      const page = await this.ensureStarted(sessionId)
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_snapshot · 读取页面', false, false, 'pointer')
       const maxItems = clampInt(opts.maxItems, 10, 300, 120)
       const data = await page.evaluate((limit) => {
@@ -868,7 +1008,7 @@ export class BrowserManager {
       throw new Error('steps must be a non-empty array')
     }
     return this._withAiLock(sessionId, `act (${steps.length} steps)`, async (s) => {
-      const page = await this.ensureStarted(sessionId, { skipRestoreUrl: true })
+      const page = await this.ensureStarted(sessionId)
       const results = []
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i] || {}
@@ -947,7 +1087,7 @@ export class BrowserManager {
           if (step.stopOnError !== false) break
         }
       }
-      this.broadcastState(sessionId)
+      this.broadcastSessionStates(sessionId)
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
@@ -974,37 +1114,14 @@ export class BrowserManager {
 
   async closeSession(sessionId = '__default__') {
     const s = this._getSession(sessionId)
-    if (s._suspendTimer) {
-      clearTimeout(s._suspendTimer)
-      s._suspendTimer = null
-    }
-    s.savedUrl = ''
-    s.sidebarOpen = false
     this.hideCursor(sessionId)
-    s.screencastActive = false
-    s.lastFrame = null
-    const toClose = [...s.pages]
-    s.pages = []
-    s.activePage = null
-    s.cdp = null
-    for (const p of toClose) {
-      if (p && !p.isClosed()) {
-        try { await p.close() } catch {}
-      }
+    const all = [...s.tabStates]
+    for (const ts of all) {
+      await this._closeTabState(s, ts, true)
     }
-    this.broadcastState(sessionId)
-    let anyAlive = false
-    for (const entry of this.sessions.values()) {
-      if (this._alivePages(entry).length > 0) {
-        anyAlive = true
-        break
-      }
-    }
-    if (!anyAlive && this.context) {
-      const ctx = this.context
-      this.context = null
-      try { await ctx.close() } catch {}
-    }
+    s.activePageId = null
+    this.broadcastSessionStates(sessionId)
+    await this._maybeCloseEmptyContext()
     return { closed: true, sessionId: s.id }
   }
 
@@ -1023,5 +1140,6 @@ export class BrowserManager {
     }
     this.sessions.clear()
     this.controlClients.clear()
+    this._pendingControlEvents.clear()
   }
 }

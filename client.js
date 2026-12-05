@@ -68,7 +68,9 @@ window.__ModuleLoader__.load({
         '.dsh-ab-reticle i:nth-child(2){animation-delay:.15s}.dsh-ab-reticle i:nth-child(3){animation-delay:.3s}.dsh-ab-reticle i:nth-child(4){animation-delay:.45s}',
         '.dsh-ab-pointer{position:relative;width:20px;height:20px;display:flex;align-items:flex-start;justify-content:flex-start;filter:drop-shadow(0 2px 4px rgba(0,0,0,.45))}',
         '.dsh-ab-ripple{position:absolute;left:-5px;top:-5px;width:28px;height:28px;border-radius:50%;border:2px solid rgba(65,124,91,.85);animation:dshAbRipple .48s ease-out forwards}',
-        '.dsh-ab-tag{padding:3px 9px;border-radius:999px;background:rgba(24,28,34,.92);color:#f3f6f4;font-size:11px;font-weight:550;line-height:1.25;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.14);max-width:200px;overflow:hidden;text-overflow:ellipsis}',
+        '.dsh-ab-tag{padding:3px 9px;border-radius:999px;background:rgba(24,28,34,.92);color:#f3f6f4;font-size:11px;font-weight:550;line-height:1.25;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.14);max-width:210px;overflow:hidden;text-overflow:ellipsis}',
+        '.dsh-ab-tag-text{display:inline-block;background:linear-gradient(90deg,rgba(243,246,244,.5) 0%,rgba(243,246,244,.5) 32%,#ffffff 50%,rgba(243,246,244,.5) 68%,rgba(243,246,244,.5) 100%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:dshAbShimmer 1.65s linear infinite}',
+        '@keyframes dshAbShimmer{0%{background-position:120% 0}100%{background-position:-100% 0}}',
         '@keyframes dshAbPulse{0%,100%{transform:scale(.88);opacity:.75}50%{transform:scale(1.12);opacity:1}}',
         '@keyframes dshAbRipple{from{transform:scale(.45);opacity:.95}to{transform:scale(1.65);opacity:0}}'
       ].join('');
@@ -110,6 +112,9 @@ window.__ModuleLoader__.load({
     function AiBrowserTab(props) {
       var visible = props.visible !== false;
       var sessionId = (props.scope && props.scope.sessionId) ? String(props.scope.sessionId) : '__default__';
+      var initialPageId = (props.tab && props.tab.meta && props.tab.meta.pageId) ? String(props.tab.meta.pageId) : '';
+      var pageIdRef = useRef(initialPageId);
+      if (initialPageId && pageIdRef.current !== initialPageId) pageIdRef.current = initialPageId;
       var wsRef = useRef(null);
       var canvasRef = useRef(null);
       var stageRef = useRef(null);
@@ -169,7 +174,7 @@ window.__ModuleLoader__.load({
 
         function connect() {
           if (disposed) return;
-          var ws = new WebSocket(buildWsUrl({ sessionId: sessionId }));
+          var ws = new WebSocket(buildWsUrl({ sessionId: sessionId, pageId: pageIdRef.current || undefined }));
           ws.binaryType = 'arraybuffer';
           wsRef.current = ws;
 
@@ -212,6 +217,15 @@ window.__ModuleLoader__.load({
             var msg;
             try { msg = JSON.parse(ev.data); } catch (e) { return; }
             if (msg.type === 'state') {
+              if (msg.pageId && !pageIdRef.current) {
+                pageIdRef.current = String(msg.pageId);
+                try {
+                  var bsSvc = props.ctx && typeof props.ctx.get === 'function' ? props.ctx.get('betterSidebar') : null;
+                  if (bsSvc && typeof bsSvc.updateTab === 'function' && props.tab && props.tab.id) {
+                    bsSvc.updateTab(props.tab.id, { meta: Object.assign({}, props.tab.meta || {}, { pageId: pageIdRef.current }) }, sessionId);
+                  }
+                } catch (e) {}
+              }
               var nextSt = Object.assign({}, stateRef.current, {
                 connected: true,
                 running: !!msg.running,
@@ -585,7 +599,7 @@ window.__ModuleLoader__.load({
                     h('i', null), h('i', null), h('i', null), h('i', null),
                     cursor.rippleKey > 0 ? h('span', { key: cursor.rippleKey, className: 'dsh-ab-ripple' }) : null
                   ),
-              cursor.label ? h('span', { className: 'dsh-ab-tag' }, cursor.label) : null
+              cursor.label ? h('span', { className: 'dsh-ab-tag' }, h('span', { className: 'dsh-ab-tag-text' }, cursor.label)) : null
             ) : null
           )
         )
@@ -606,52 +620,103 @@ window.__ModuleLoader__.load({
               description: 'Playwright/CDP 实时交互浏览器，支持 AI PTC 操控与人工接管',
               icon: BrowserIcon,
               order: 45,
-              single: true,
+              single: false,
+              createTab: function () {
+                return { tab: { id: 'ai-browser-' + Math.random().toString(36).slice(2, 8), title: 'AI 浏览器' } };
+              },
               component: AiBrowserTab,
-              onClose: function (_tab, scope) {
+              onClose: function (tab, scope) {
                 var sid = (scope && scope.sessionId) ? String(scope.sessionId) : '';
+                var pid = (tab && tab.meta && tab.meta.pageId) ? String(tab.meta.pageId) : '';
                 if (sid && ctrlWsRef.ws && ctrlWsRef.ws.readyState === 1) {
-                  try { ctrlWsRef.ws.send(JSON.stringify({ type: 'sidebar-closed', sessionId: sid })); } catch (e) {}
+                  try { ctrlWsRef.ws.send(JSON.stringify({ type: 'sidebar-closed', sessionId: sid, pageId: pid })); } catch (e) {}
                 }
               }
             });
           }, 'dsh-ai-browser: register sidebar tab');
 
-          // Global control socket: auto-open the calling session's AI browser tab
+          // Global control socket: multi-tab auto-open, focus-tab & close-tab
           if (typeof svc.openTab === 'function') {
             ctx.effect(function () {
               var disposed = false;
               var ws = null;
               var timer = 0;
               var retryMs = 1000;
-              var pendingAutoOpens = Object.create(null);
+              var pendingActions = [];
 
-              function tryOpenForSession(sid, attempt) {
-                if (disposed || !pendingAutoOpens[sid]) return;
+              function findSidebarTab(sid, pid) {
+                try {
+                  var sr = typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null;
+                  var rows = sr && sr.openTabs && typeof sr.openTabs.getSnapshot === 'function' ? sr.openTabs.getSnapshot() : [];
+                  for (var i = 0; i < rows.length; i++) {
+                    var row = rows[i];
+                    if (row.sessionId !== sid || row.kind !== 'ai-browser') continue;
+                    var rpid = row.params && row.params.meta && row.params.meta.pageId;
+                    if (rpid === pid) return { sr: sr, tabId: row.tabId };
+                  }
+                  // Fallback: if this is the first tab and no pageId was set on the manual tab yet
+                  if (pid === 'p1') {
+                    for (var j = 0; j < rows.length; j++) {
+                      var row2 = rows[j];
+                      if (row2.sessionId === sid && row2.kind === 'ai-browser' && !(row2.params && row2.params.meta && row2.params.meta.pageId)) {
+                        return { sr: sr, tabId: row2.tabId };
+                      }
+                    }
+                  }
+                } catch (e) {}
+                return null;
+              }
+
+              function runAction(act, attempt) {
+                if (disposed) return;
                 var snap = typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
-                if (snap && snap.sessionId && snap.sessionId !== sid) return;
+                if (snap && snap.sessionId && snap.sessionId !== act.sessionId) return;
                 setTimeout(function () {
-                  if (disposed || !pendingAutoOpens[sid]) return;
+                  if (disposed) return;
                   var cur = typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
-                  if (cur && cur.sessionId && cur.sessionId !== sid) return;
+                  if (cur && cur.sessionId && cur.sessionId !== act.sessionId) return;
                   try {
-                    svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: true }, { sessionId: sid });
-                    delete pendingAutoOpens[sid];
+                    var existing = findSidebarTab(act.sessionId, act.pageId);
+                    if (act.type === 'auto-open') {
+                      if (existing && existing.sr && typeof existing.sr.focus === 'function') {
+                        existing.sr.focus(existing.tabId);
+                      } else {
+                        svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: true, meta: { pageId: act.pageId } }, { sessionId: act.sessionId });
+                      }
+                    } else if (act.type === 'focus-tab') {
+                      if (existing && existing.sr && typeof existing.sr.focus === 'function') {
+                        existing.sr.focus(existing.tabId);
+                      } else if ((attempt || 0) < 4) {
+                        setTimeout(function () { runAction(act, (attempt || 0) + 1); }, 200);
+                        return;
+                      }
+                    } else if (act.type === 'close-tab') {
+                      if (existing && existing.sr && typeof existing.sr.close === 'function') {
+                        existing.sr.close(existing.tabId);
+                      }
+                    }
+                    pendingActions = pendingActions.filter(function (x) { return x !== act; });
                   } catch (e) {
                     if ((attempt || 0) < 5) {
-                      setTimeout(function () { tryOpenForSession(sid, (attempt || 0) + 1); }, 250);
+                      setTimeout(function () { runAction(act, (attempt || 0) + 1); }, 250);
                     }
                   }
                 }, 150);
+              }
+
+              function flushForSession(sid) {
+                for (var i = 0; i < pendingActions.length; i++) {
+                  if (pendingActions[i].sessionId === sid) {
+                    runAction(pendingActions[i], 0);
+                  }
+                }
               }
 
               var unsubState = typeof svc.subscribeState === 'function'
                 ? svc.subscribeState(function () {
                     var snap = typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
                     var curSid = snap && snap.sessionId ? String(snap.sessionId) : '';
-                    if (curSid && pendingAutoOpens[curSid]) {
-                      tryOpenForSession(curSid, 0);
-                    }
+                    if (curSid) flushForSession(curSid);
                   })
                 : null;
 
@@ -663,10 +728,11 @@ window.__ModuleLoader__.load({
                 ws.onmessage = function (ev) {
                   var msg;
                   try { msg = JSON.parse(ev.data); } catch (e) { return; }
-                  if (msg && msg.type === 'auto-open' && msg.sessionId) {
-                    var sid = String(msg.sessionId);
-                    pendingAutoOpens[sid] = true;
-                    tryOpenForSession(sid, 0);
+                  if (!msg || !msg.sessionId) return;
+                  if (msg.type === 'auto-open' || msg.type === 'focus-tab' || msg.type === 'close-tab') {
+                    var act = { type: msg.type, sessionId: String(msg.sessionId), pageId: String(msg.pageId || '') };
+                    pendingActions.push(act);
+                    runAction(act, 0);
                   }
                 };
                 ws.onclose = function () {

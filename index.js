@@ -157,14 +157,17 @@ export function apply(ctx, config = {}) {
       wss.handleUpgrade(req, socket, head, (ws) => {
         let role = 'tab'
         let sid = '__default__'
+        let reqPageId = null
         try {
           const u = new URL(req.url || '/', 'http://127.0.0.1')
           role = u.searchParams.get('role') || 'tab'
           sid = u.searchParams.get('sessionId') || '__default__'
+          reqPageId = u.searchParams.get('pageId') || null
         } catch {}
 
         const client = {
           visible: true,
+          pageId: reqPageId,
           send(obj) {
             if (ws.readyState === 1) ws.send(JSON.stringify(obj))
           },
@@ -179,7 +182,7 @@ export function apply(ctx, config = {}) {
             let msg
             try { msg = JSON.parse(String(raw)) } catch { return }
             if (msg && msg.type === 'sidebar-closed' && msg.sessionId) {
-              manager.setSidebarClosed(msg.sessionId)
+              manager.setSidebarClosed(msg.sessionId, msg.pageId || null).catch(() => {})
             }
           })
           ws.on('close', () => {
@@ -188,7 +191,7 @@ export function apply(ctx, config = {}) {
           return
         }
 
-        manager.addClient(sid, client)
+        const boundPageId = manager.addClient(sid, reqPageId, client)
 
         ws.on('message', async (raw) => {
           let msg
@@ -197,19 +200,19 @@ export function apply(ctx, config = {}) {
             if (msg.type === 'visibility') {
               manager.setClientVisible(sid, client, !!msg.visible)
             } else if (msg.type === 'start') {
-              await manager.ensureStarted(sid)
+              await manager.ensureStarted(sid, { pageId: boundPageId, fromUi: true })
             } else if (msg.type === 'goto' && msg.url) {
-              await manager.open(sid, msg.url, { fromUi: true })
+              await manager.open(sid, msg.url, { pageId: boundPageId, fromUi: true })
             } else if (msg.type === 'nav') {
-              await manager.navigateNav(sid, msg.action)
+              await manager.navigateNav(sid, boundPageId, msg.action)
             } else if (msg.type === 'viewport') {
               await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height }, { initOnly: !!msg.initOnly })
             } else if (msg.type === 'takeover') {
               manager.setTakeover(sid, !!msg.enabled)
             } else if (msg.type === 'input') {
-              await manager.handleInput(sid, msg)
+              await manager.handleInput(sid, boundPageId, msg)
             } else if (msg.type === 'close') {
-              await manager.closeSession(sid)
+              await manager.setSidebarClosed(sid, boundPageId)
             }
           } catch (err) {
             client.send({ type: 'error', message: err && err.message ? err.message : String(err) })

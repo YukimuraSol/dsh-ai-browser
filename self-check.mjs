@@ -28,14 +28,18 @@ async function run() {
   }
 
   let autoOpenCount = 0
+  let focusTabCount = 0
+  let closeTabCount = 0
   const ctrlClient = {
     send(msg) {
       if (msg.type === 'auto-open' && msg.sessionId === 'sessionA') autoOpenCount++
+      if (msg.type === 'focus-tab' && msg.sessionId === 'sessionA') focusTabCount++
+      if (msg.type === 'close-tab' && msg.sessionId === 'sessionA') closeTabCount++
     }
   }
   mgr.addControlClient(ctrlClient)
-  mgr.addClient('sessionA', clientA)
-  mgr.addClient('sessionB', clientB)
+  const pageIdA1 = mgr.addClient('sessionA', null, clientA)
+  const pageIdB1 = mgr.addClient('sessionB', null, clientB)
 
   try {
     console.log('1. Opening live page in sessionA + auto-open push...')
@@ -53,7 +57,7 @@ async function run() {
     assert.ok(framesA > 0, 'Expected at least 1 screencast frame from CDP')
     console.log('   OK screencast frames received:', framesA)
 
-    console.log('3. Testing per-session tab isolation (sessionA vs sessionB)...')
+    console.log('3. Testing per-session tab isolation & multi-tab focus/close events...')
     await mgr.open('sessionB', 'about:blank')
     const stA = await mgr.getStatus('sessionA')
     const stB = await mgr.getStatus('sessionB')
@@ -61,7 +65,14 @@ async function run() {
     assert.equal(stB.tabs.length, 1)
     assert.ok(stA.tabs[0].url.includes('starfallmiracle.top'))
     assert.equal(stB.tabs[0].url, 'about:blank')
-    console.log('   OK sessionA and sessionB share 1 Chromium with isolated tabs')
+    // Multi-tab: tab_new -> tab_switch -> tab_close
+    const newTabSt = await mgr.manageControl('sessionA', 'tab_new')
+    assert.equal(newTabSt.tabs.length, 2)
+    await mgr.manageControl('sessionA', 'tab_switch', { index: 0 })
+    assert.ok(focusTabCount >= 1, 'tab_switch should emit focus-tab')
+    await mgr.manageControl('sessionA', 'tab_close', { index: 1 })
+    assert.ok(closeTabCount >= 1, 'tab_close should emit close-tab')
+    console.log('   OK sessionA/sessionB isolated & multi-tab focus/close verified')
 
     console.log('4. Taking interactive snapshot & batch PTC act on sessionA...')
     const snap = await mgr.snapshot('sessionA')
@@ -81,14 +92,14 @@ async function run() {
     await mgr.setViewportMode('follow', { width: 820, height: 700 })
     assert.equal(mgr.viewport.width, 820)
     // L1 closes tab -> keep 820x700
-    mgr.setClientVisible('sessionA', clientA, false)
-    mgr.setSidebarClosed('sessionA')
+    mgr.removeClient('sessionA', clientA)
+    await mgr.setSidebarClosed('sessionA', pageIdA1)
     await new Promise((r) => setTimeout(r, 40))
     assert.equal(mgr.viewport.width, 820)
     assert.equal(mgr.viewportMode, 'follow')
     // L2 also closes tab -> mode stays 'follow', effective size degrades to 1440x900 (after 150ms debounce)
-    mgr.setClientVisible('sessionB', clientB, false)
-    mgr.setSidebarClosed('sessionB')
+    mgr.removeClient('sessionB', clientB)
+    await mgr.setSidebarClosed('sessionB', pageIdB1)
     await new Promise((r) => setTimeout(r, 220))
     assert.equal(mgr.viewportMode, 'follow')
     assert.equal(mgr.viewport.width, 1440)
@@ -99,7 +110,7 @@ async function run() {
     await new Promise((r) => setTimeout(r, 40))
     assert.equal(mgr.getState('subagent1').degradedToDesktop, false)
     assert.equal(mgr.viewport.width, 820)
-    mgr.setSidebarClosed('subagent1')
+    await mgr.setSidebarClosed('subagent1')
     await new Promise((r) => setTimeout(r, 220))
     assert.equal(mgr.getState('sessionA').degradedToDesktop, true)
     // Agent can still switch to mobile while all sidebars are closed, and back to follow
@@ -111,7 +122,9 @@ async function run() {
     assert.equal(fol.degradedToDesktop, true)
     assert.equal(fol.width, 1440)
     // Re-open L1 -> restores 820x700
+    mgr.addClient('sessionA', null, clientA)
     mgr.setClientVisible('sessionA', clientA, true)
+    await mgr.open('sessionA', 'http://starfallmiracle.top:8765/')
     await new Promise((r) => setTimeout(r, 40))
     assert.equal(mgr.viewport.width, 820)
     assert.equal(mgr.viewport.height, 700)
@@ -142,16 +155,17 @@ async function run() {
 
     // Idle suspend: !agentRunning && !visible -> suspends page while preserving savedUrl
     mgr.setClientVisible('sessionA', clientA, false)
-    await mgr._suspendSession('sessionA')
-    const suspSt = mgr.getState('sessionA')
+    await mgr._suspendTab('sessionA', clientA.pageId)
+    const suspSt = mgr.getState('sessionA', clientA.pageId)
     assert.equal(suspSt.running, false)
     assert.equal(suspSt.suspended, true)
     assert.ok(suspSt.url.includes('starfallmiracle.top'))
     // Resume on demand -> reloads savedUrl
-    await mgr.ensureStarted('sessionA')
+    await mgr.ensureStarted('sessionA', { pageId: clientA.pageId })
     assert.ok((await mgr.getStatus('sessionA')).url.includes('starfallmiracle.top'))
     mgr.setClientVisible('sessionA', clientA, true)
 
+    await mgr.open('sessionB', 'about:blank')
     await mgr.closeSession('sessionA')
     assert.ok(mgr.context, 'Chromium should stay alive while sessionB still has a tab')
     assert.equal((await mgr.getStatus('sessionB')).tabs.length, 1)
