@@ -61,6 +61,10 @@ async function run() {
     }
     console.log('   OK origin policy verified (' + originCases.length + ' cases)')
 
+    console.log('0b. Testing WebSocket base URL resolution (Desktop shell vs plain page)...')
+    await import('./ws-url-check.mjs')
+    await import('./ws-url-guard.mjs')
+
     console.log('1. Opening live page in sessionA + auto-open push...')
     const openedA = await mgr.open('sessionA', 'http://starfallmiracle.top:8765/', { viewport: 'desktop' })
     assert.equal(openedA.viewport.width, 1440)

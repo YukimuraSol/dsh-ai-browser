@@ -22,8 +22,30 @@ window.__ModuleLoader__.load({
       if (prim && prim.TextShimmer) TextShimmer = prim.TextShimmer;
     } catch (e) {}
 
+    /**
+     * Absolute base URL for this plugin's WebSocket route.
+     *
+     * A plain http(s) page can resolve against its own location. The Desktop
+     * shell cannot: it serves the GUI from the custom scheme `dsh-app://app/`,
+     * where `location.host` is the literal string `app`, so resolving
+     * `/ai-browser/ws` against it yields `ws://app/ai-browser/ws` — a host that
+     * never resolves, and every socket then fails. The shell publishes the
+     * Host's real address on `__DSH_TRANSPORT__.streamBaseUrl` (the same source
+     * DSH's own downlink mux reads), so prefer it whenever it exists.
+     *
+     * ponytail: no probing and no fallback list — one injected value, then the
+     * page's own origin, which is exactly the two deployments that exist.
+     */
+    function wsBase() {
+      try {
+        var injected = globalThis.__DSH_TRANSPORT__ && globalThis.__DSH_TRANSPORT__.streamBaseUrl;
+        if (typeof injected === 'string' && injected) return injected;
+      } catch (e) {}
+      var origin = location.protocol === 'https:' ? 'https://' : 'http://';
+      return origin + location.host;
+    }
+
     function buildWsUrl(extraParams) {
-      var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       var q = location.search || '';
       var qs = [];
       if (q && q.length > 1) qs.push(q.slice(1));
@@ -34,7 +56,11 @@ window.__ModuleLoader__.load({
           }
         });
       }
-      return proto + '//' + location.host + '/ai-browser/ws' + (qs.length ? ('?' + qs.join('&')) : '');
+      var url = new URL('/ai-browser/ws', wsBase());
+      if (url.protocol === 'https:') url.protocol = 'wss:';
+      else if (url.protocol === 'http:') url.protocol = 'ws:';
+      url.search = qs.length ? ('?' + qs.join('&')) : '';
+      return url.toString();
     }
 
     function modifiersFromEvent(e) {
