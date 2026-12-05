@@ -121,7 +121,7 @@ async function run() {
     assert.equal(cursorsA[cursorsA.length - 1].visible, false)
     console.log('   OK session-scoped cursor & reasoning gate verified')
 
-    console.log('7. Testing screenshot, takeover lock, and per-session close...')
+    console.log('7. Testing screenshot, takeover lock, idle suspend/resume, and per-session close...')
     const shot = await mgr.screenshot('sessionA')
     assert.ok(existsSync(shot.path))
     mgr.setTakeover('sessionA', true)
@@ -129,6 +129,18 @@ async function run() {
     try { await mgr.snapshot('sessionA') } catch (err) { blocked = /takeover/i.test(err.message) }
     assert.ok(blocked)
     mgr.setTakeover('sessionA', false)
+
+    // Idle suspend: !agentRunning && !visible -> suspends page while preserving savedUrl
+    mgr.setClientVisible('sessionA', clientA, false)
+    await mgr._suspendSession('sessionA')
+    const suspSt = mgr.getState('sessionA')
+    assert.equal(suspSt.running, false)
+    assert.equal(suspSt.suspended, true)
+    assert.ok(suspSt.url.includes('starfallmiracle.top'))
+    // Resume on demand -> reloads savedUrl
+    await mgr.ensureStarted('sessionA')
+    assert.ok((await mgr.getStatus('sessionA')).url.includes('starfallmiracle.top'))
+    mgr.setClientVisible('sessionA', clientA, true)
 
     await mgr.closeSession('sessionA')
     assert.ok(mgr.context, 'Chromium should stay alive while sessionB still has a tab')

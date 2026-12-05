@@ -226,6 +226,7 @@ window.__ModuleLoader__.load({
               stateRef.current = nextSt;
               setSt(nextSt);
               if (!urlEditingRef.current && msg.url && msg.url !== 'about:blank') {
+                urlInputRef.current = msg.url;
                 setUrlInput(msg.url);
               }
               if (!msg.followSizeInitialized && msg.viewportMode === 'follow' && visibleRef.current && stageRef.current) {
@@ -239,7 +240,7 @@ window.__ModuleLoader__.load({
               }
               if (!msg.running && !msg.aiBusy && visibleRef.current && !autoStartedRef.current) {
                 autoStartedRef.current = true;
-                var initUrl = String(urlInputRef.current || '').trim();
+                var initUrl = String((msg.url && msg.url !== 'about:blank') ? msg.url : (urlInputRef.current || '')).trim();
                 if (initUrl) send({ type: 'goto', url: initUrl });
                 else send({ type: 'start' });
               }
@@ -306,12 +307,14 @@ window.__ModuleLoader__.load({
         };
       }, [sessionId]);
 
-      // Sync tab visibility so screencast pauses when hidden
+      // Sync tab visibility so screencast pauses when hidden and auto-resumes when shown
       useEffect(function () {
         send({ type: 'visibility', visible: visible });
-        if (visible && stateRef.current.connected && !stateRef.current.running && !stateRef.current.aiBusy && !autoStartedRef.current) {
+        if (!visible) {
+          autoStartedRef.current = false;
+        } else if (stateRef.current.connected && !stateRef.current.running && !stateRef.current.aiBusy && !autoStartedRef.current) {
           autoStartedRef.current = true;
-          var initUrl2 = String(urlInputRef.current || '').trim();
+          var initUrl2 = String((stateRef.current.url && stateRef.current.url !== 'about:blank') ? stateRef.current.url : (urlInputRef.current || '')).trim();
           if (initUrl2) send({ type: 'goto', url: initUrl2 });
           else send({ type: 'start' });
         }

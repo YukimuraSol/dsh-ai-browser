@@ -81,7 +81,9 @@ export class BrowserManager {
         aiCursor: { visible: false, x: 0, y: 0, label: '', mode: 'thinking', at: 0 },
         _lastPointerAt: 0,
         _thinkingTimer: null,
-        _startPromise: null
+        _suspendTimer: null,
+        _startPromise: null,
+        savedUrl: ''
       }
       this.sessions.set(sid, s)
     }
@@ -124,12 +126,15 @@ export class BrowserManager {
     try {
       if (s.activePage && !s.activePage.isClosed()) {
         url = s.activePage.url() || 'about:blank'
+      } else if (s.savedUrl) {
+        url = s.savedUrl
       }
     } catch {}
     const openSidebarCount = this.getOpenSidebarCount()
     return {
       sessionId: s.id,
       running: !!(this.context && s.activePage && !s.activePage.isClosed()),
+      suspended: !!(s.savedUrl && (!s.activePage || s.activePage.isClosed())),
       url,
       title: '',
       tabCount: pages.length,
@@ -218,6 +223,7 @@ export class BrowserManager {
     if (!next) {
       this.hideCursor(sessionId)
     }
+    this._scheduleSuspendCheck(sessionId)
     this.broadcastState(sessionId)
   }
 
@@ -310,6 +316,7 @@ export class BrowserManager {
   addClient(sessionId, client) {
     const s = this._getSession(sessionId)
     s.clients.add(client)
+    this._scheduleSuspendCheck(sessionId)
     this._scheduleSidebarViewportSync()
     if (s.lastFrame && client.visible) {
       try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
@@ -320,6 +327,7 @@ export class BrowserManager {
   removeClient(sessionId, client) {
     const s = this._getSession(sessionId)
     s.clients.delete(client)
+    this._scheduleSuspendCheck(sessionId)
     this._scheduleSidebarViewportSync()
     this._syncScreencast(s).catch(() => {})
   }
@@ -327,11 +335,65 @@ export class BrowserManager {
   setClientVisible(sessionId, client, visible) {
     const s = this._getSession(sessionId)
     client.visible = !!visible
+    this._scheduleSuspendCheck(sessionId)
     this._scheduleSidebarViewportSync()
     if (client.visible && s.lastFrame) {
       try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
     }
     this._syncScreencast(s).catch(() => {})
+  }
+
+  _scheduleSuspendCheck(sessionId) {
+    const s = this._getSession(sessionId)
+    if (s.agentRunning || s.aiBusy || this._hasVisibleClient(s)) {
+      if (s._suspendTimer) {
+        clearTimeout(s._suspendTimer)
+        s._suspendTimer = null
+      }
+      return
+    }
+    if (this._alivePages(s).length === 0) return
+    if (!s._suspendTimer) {
+      s._suspendTimer = setTimeout(() => {
+        s._suspendTimer = null
+        this._suspendSession(sessionId).catch(() => {})
+      }, 3000)
+    }
+  }
+
+  async _suspendSession(sessionId) {
+    const s = this._getSession(sessionId)
+    if (s.agentRunning || s.aiBusy || this._hasVisibleClient(s)) return
+    if (s.activePage && !s.activePage.isClosed()) {
+      try {
+        const cur = s.activePage.url()
+        if (cur && cur !== 'about:blank') s.savedUrl = cur
+      } catch {}
+    }
+    s.screencastActive = false
+    s.lastFrame = null
+    const toClose = [...s.pages]
+    s.pages = []
+    s.activePage = null
+    s.cdp = null
+    for (const p of toClose) {
+      if (p && !p.isClosed()) {
+        try { await p.close() } catch {}
+      }
+    }
+    this.broadcastState(sessionId)
+    let anyAlive = false
+    for (const entry of this.sessions.values()) {
+      if (this._alivePages(entry).length > 0) {
+        anyAlive = true
+        break
+      }
+    }
+    if (!anyAlive && this.context) {
+      const ctx = this.context
+      this.context = null
+      try { await ctx.close() } catch {}
+    }
   }
 
   _hasVisibleClient(s) {
@@ -373,8 +435,12 @@ export class BrowserManager {
     return this.context
   }
 
-  async ensureStarted(sessionId = '__default__') {
+  async ensureStarted(sessionId = '__default__', opts = {}) {
     const s = this._getSession(sessionId)
+    if (s._suspendTimer) {
+      clearTimeout(s._suspendTimer)
+      s._suspendTimer = null
+    }
     if (this.context && s.activePage && !s.activePage.isClosed()) {
       return s.activePage
     }
@@ -392,6 +458,9 @@ export class BrowserManager {
       this._claimedPages.add(page)
       s.pages.push(page)
       await this._attachPage(s, page)
+      if (!opts.skipRestoreUrl && s.savedUrl && s.savedUrl !== 'about:blank') {
+        await page.goto(s.savedUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
+      }
       return page
     })().finally(() => {
       s._startPromise = null
@@ -674,7 +743,7 @@ export class BrowserManager {
           await this.setViewportMode('custom', opts.viewport)
         }
       }
-      const page = await this.ensureStarted(sessionId)
+      const page = await this.ensureStarted(sessionId, { skipRestoreUrl: true })
       if (!opts.fromUi) {
         this.notifyAutoOpen(sessionId)
       }
@@ -706,7 +775,7 @@ export class BrowserManager {
 
   async snapshot(sessionId, opts = {}) {
     return this._withAiLock(sessionId, 'snapshot', async (s) => {
-      const page = await this.ensureStarted(sessionId)
+      const page = await this.ensureStarted(sessionId, { skipRestoreUrl: true })
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_snapshot · 读取页面', false, false, 'pointer')
       const maxItems = clampInt(opts.maxItems, 10, 300, 120)
       const data = await page.evaluate((limit) => {
@@ -784,7 +853,7 @@ export class BrowserManager {
       throw new Error('steps must be a non-empty array')
     }
     return this._withAiLock(sessionId, `act (${steps.length} steps)`, async (s) => {
-      const page = await this.ensureStarted(sessionId)
+      const page = await this.ensureStarted(sessionId, { skipRestoreUrl: true })
       const results = []
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i] || {}
@@ -890,6 +959,11 @@ export class BrowserManager {
 
   async closeSession(sessionId = '__default__') {
     const s = this._getSession(sessionId)
+    if (s._suspendTimer) {
+      clearTimeout(s._suspendTimer)
+      s._suspendTimer = null
+    }
+    s.savedUrl = ''
     this.hideCursor(sessionId)
     s.screencastActive = false
     s.lastFrame = null
