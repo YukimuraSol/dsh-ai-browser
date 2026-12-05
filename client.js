@@ -112,7 +112,7 @@ window.__ModuleLoader__.load({
     function AiBrowserTab(props) {
       var visible = props.visible !== false;
       var sessionId = (props.scope && props.scope.sessionId) ? String(props.scope.sessionId) : '__default__';
-      var initialPageId = (props.tab && props.tab.meta && props.tab.meta.pageId) ? String(props.tab.meta.pageId) : '';
+      var initialPageId = (props.pageId) ? String(props.pageId) : ((props.tab && props.tab.meta && props.tab.meta.pageId) ? String(props.tab.meta.pageId) : '');
       var pageIdRef = useRef(initialPageId);
       if (initialPageId && pageIdRef.current !== initialPageId) pageIdRef.current = initialPageId;
       var wsRef = useRef(null);
@@ -606,13 +606,113 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function makeResourceAddress(sid, pid) {
+      return 'dsh-resource://ai-browser/' + encodeURIComponent(String(sid)) + '/' + encodeURIComponent(String(pid));
+    }
+
+    function parseResourceAddress(addr) {
+      var m = String(addr || '').match(/^dsh-resource:\/\/ai-browser\/([^\/?#]+)\/([^\/?#]+)/);
+      if (!m) return null;
+      try {
+        return { sessionId: decodeURIComponent(m[1]), pageId: decodeURIComponent(m[2]) };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function AiBrowserResourceBody(props) {
+      var useInfo = props.useTabInfo;
+      if (!useInfo) {
+        try {
+          var srPkg = require('@deepseek-ai/dsh-client-ui-sidebar-right');
+          if (srPkg && srPkg.useTabInfo) useInfo = srPkg.useTabInfo;
+        } catch (e) {}
+      }
+      var info = typeof useInfo === 'function' ? useInfo() : null;
+      var tab = info && info.tab ? info.tab : null;
+      var parsed = tab ? parseResourceAddress(tab.contentId) : null;
+      var sid = parsed ? parsed.sessionId : '__default__';
+      var pid = parsed ? parsed.pageId : '';
+      var vis = tab ? (tab.visible !== false) : true;
+
+      useEffect(function () {
+        if (!tab || !tab.signal || !sid || !pid) return;
+        var onAbort = function () {
+          if (typeof props.onResourceClosed === 'function') {
+            props.onResourceClosed(sid, pid);
+          }
+        };
+        tab.signal.addEventListener('abort', onAbort, { once: true });
+        return function () {
+          try { tab.signal.removeEventListener('abort', onAbort); } catch (e) {}
+        };
+      }, [tab && tab.id, sid, pid]);
+
+      return h(AiBrowserTab, {
+        ctx: props.ctx,
+        scope: { sessionId: sid },
+        tab: { id: (tab && tab.id) || ('res-' + pid), meta: { pageId: pid } },
+        pageId: pid,
+        visible: vis
+      });
+    }
+
     return {
       name: 'dsh-ai-browser',
       inject: { betterSidebar: { required: false } },
       apply: function (ctx) {
+        var ctrlWsRef = { ws: null };
+        var srRef = { sr: null };
+
+        function sendSidebarClosed(sid, pid) {
+          if (sid && ctrlWsRef.ws && ctrlWsRef.ws.readyState === 1) {
+            try { ctrlWsRef.ws.send(JSON.stringify({ type: 'sidebar-closed', sessionId: sid, pageId: pid || '' })); } catch (e) {}
+          }
+        }
+
+        // Register native resource tab type ("dsh-resource://ai-browser/<sid>/<pageId>") for true multi-tab sidebar instances
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['sidebarRightTabs', 'sidebarRight'], function (subCtx) {
+            var tabs = typeof subCtx.get === 'function' ? subCtx.get('sidebarRightTabs') : subCtx.sidebarRightTabs;
+            var sr = typeof subCtx.get === 'function' ? subCtx.get('sidebarRight') : subCtx.sidebarRight;
+            srRef.sr = sr || null;
+            if (!tabs || typeof tabs.register !== 'function' || !subCtx.slots) return;
+            var nativeId = 'dsh-ai-browser:page';
+            subCtx.effect(function () {
+              return tabs.register({
+                id: nativeId,
+                kind: 'ai-browser-page',
+                keepMounted: true,
+                patterns: ['dsh-resource://ai-browser/**'],
+                canOpen: function (address) {
+                  return String(address || '').indexOf('dsh-resource://ai-browser/') === 0;
+                },
+                priority: 'extension',
+                title: function (address) {
+                  var p = parseResourceAddress(address);
+                  return p && p.pageId ? ('AI 浏览器 · ' + p.pageId) : 'AI 浏览器';
+                }
+              });
+            }, 'dsh-ai-browser: register native resource tab');
+
+            if (typeof subCtx.slots.inject === 'function' && typeof subCtx.slots.register === 'function') {
+              subCtx.effect(function () {
+                return subCtx.slots.inject('sidebar.right.pane.tab', function () {
+                  return subCtx.slots.register({
+                    name: 'sidebar.right.pane.tab',
+                    key: nativeId,
+                    inject: function () {
+                      return { ctx: subCtx, onResourceClosed: sendSidebarClosed };
+                    }
+                  }, AiBrowserResourceBody);
+                });
+              }, 'dsh-ai-browser: register native resource tab body');
+            }
+          });
+        }
+
         function register(svc) {
           if (!svc || typeof svc.registerTab !== 'function') return;
-          var ctrlWsRef = { ws: null };
           ctx.effect(function () {
             return svc.registerTab({
               id: 'ai-browser',
@@ -628,14 +728,12 @@ window.__ModuleLoader__.load({
               onClose: function (tab, scope) {
                 var sid = (scope && scope.sessionId) ? String(scope.sessionId) : '';
                 var pid = (tab && tab.meta && tab.meta.pageId) ? String(tab.meta.pageId) : '';
-                if (sid && ctrlWsRef.ws && ctrlWsRef.ws.readyState === 1) {
-                  try { ctrlWsRef.ws.send(JSON.stringify({ type: 'sidebar-closed', sessionId: sid, pageId: pid })); } catch (e) {}
-                }
+                sendSidebarClosed(sid, pid);
               }
             });
           }, 'dsh-ai-browser: register sidebar tab');
 
-          // Global control socket: multi-tab auto-open, focus-tab & close-tab
+          // Global control socket: multi-tab auto-open, focus-tab & close-tab via native openResource
           if (typeof svc.openTab === 'function') {
             ctx.effect(function () {
               var disposed = false;
@@ -644,23 +742,15 @@ window.__ModuleLoader__.load({
               var retryMs = 1000;
               var pendingActions = [];
 
-              function findSidebarTab(sid, pid) {
+              function findResourceTab(sid, pid) {
                 try {
-                  var sr = typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null;
+                  var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+                  var addr = makeResourceAddress(sid, pid);
                   var rows = sr && sr.openTabs && typeof sr.openTabs.getSnapshot === 'function' ? sr.openTabs.getSnapshot() : [];
                   for (var i = 0; i < rows.length; i++) {
                     var row = rows[i];
-                    if (row.sessionId !== sid || row.kind !== 'ai-browser') continue;
-                    var rpid = row.params && row.params.meta && row.params.meta.pageId;
-                    if (rpid === pid) return { sr: sr, tabId: row.tabId };
-                  }
-                  // Fallback: if this is the first tab and no pageId was set on the manual tab yet
-                  if (pid === 'p1') {
-                    for (var j = 0; j < rows.length; j++) {
-                      var row2 = rows[j];
-                      if (row2.sessionId === sid && row2.kind === 'ai-browser' && !(row2.params && row2.params.meta && row2.params.meta.pageId)) {
-                        return { sr: sr, tabId: row2.tabId };
-                      }
+                    if (row.sessionId === sid && row.contentId === addr) {
+                      return { sr: sr, tabId: row.tabId };
                     }
                   }
                 } catch (e) {}
@@ -676,21 +766,16 @@ window.__ModuleLoader__.load({
                   var cur = typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
                   if (cur && cur.sessionId && cur.sessionId !== act.sessionId) return;
                   try {
-                    var existing = findSidebarTab(act.sessionId, act.pageId);
-                    if (act.type === 'auto-open') {
-                      if (existing && existing.sr && typeof existing.sr.focus === 'function') {
-                        existing.sr.focus(existing.tabId);
+                    var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+                    var addr = makeResourceAddress(act.sessionId, act.pageId);
+                    if (act.type === 'auto-open' || act.type === 'focus-tab') {
+                      if (sr && typeof sr.openResource === 'function') {
+                        sr.openResource(addr, { revealIfOpened: true });
                       } else {
                         svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: true, meta: { pageId: act.pageId } }, { sessionId: act.sessionId });
                       }
-                    } else if (act.type === 'focus-tab') {
-                      if (existing && existing.sr && typeof existing.sr.focus === 'function') {
-                        existing.sr.focus(existing.tabId);
-                      } else if ((attempt || 0) < 4) {
-                        setTimeout(function () { runAction(act, (attempt || 0) + 1); }, 200);
-                        return;
-                      }
                     } else if (act.type === 'close-tab') {
+                      var existing = findResourceTab(act.sessionId, act.pageId);
                       if (existing && existing.sr && typeof existing.sr.close === 'function') {
                         existing.sr.close(existing.tabId);
                       }
