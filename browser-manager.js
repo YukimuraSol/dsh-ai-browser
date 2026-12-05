@@ -83,7 +83,8 @@ export class BrowserManager {
         _thinkingTimer: null,
         _suspendTimer: null,
         _startPromise: null,
-        savedUrl: ''
+        savedUrl: '',
+        sidebarOpen: false
       }
       this.sessions.set(sid, s)
     }
@@ -98,9 +99,7 @@ export class BrowserManager {
   getOpenSidebarCount() {
     let count = 0
     for (const s of this.sessions.values()) {
-      for (const c of s.clients) {
-        if (c.visible) count++
-      }
+      if (s.sidebarOpen || this._hasVisibleClient(s)) count++
     }
     return count
   }
@@ -206,6 +205,11 @@ export class BrowserManager {
   notifyAutoOpen(sessionId) {
     const sid = String(sessionId || '__default__')
     if (!sid || sid === '__default__') return
+    const s = this._getSession(sid)
+    if (!s.sidebarOpen) {
+      s.sidebarOpen = true
+      this._scheduleSidebarViewportSync()
+    }
     if (this.controlClients.size === 0) {
       this._pendingAutoOpens.add(sid)
       return
@@ -213,6 +217,15 @@ export class BrowserManager {
     for (const c of this.controlClients) {
       try { c.send({ type: 'auto-open', sessionId: sid }) } catch {}
     }
+  }
+
+  setSidebarClosed(sessionId) {
+    const sid = String(sessionId || '__default__')
+    const s = this._getSession(sid)
+    if (!s.sidebarOpen) return
+    s.sidebarOpen = false
+    this._scheduleSuspendCheck(sid)
+    this._scheduleSidebarViewportSync()
   }
 
   setAgentRunning(sessionId, running) {
@@ -316,6 +329,7 @@ export class BrowserManager {
   addClient(sessionId, client) {
     const s = this._getSession(sessionId)
     s.clients.add(client)
+    if (client.visible) s.sidebarOpen = true
     this._scheduleSuspendCheck(sessionId)
     this._scheduleSidebarViewportSync()
     if (s.lastFrame && client.visible) {
@@ -335,6 +349,7 @@ export class BrowserManager {
   setClientVisible(sessionId, client, visible) {
     const s = this._getSession(sessionId)
     client.visible = !!visible
+    if (client.visible) s.sidebarOpen = true
     this._scheduleSuspendCheck(sessionId)
     this._scheduleSidebarViewportSync()
     if (client.visible && s.lastFrame) {
@@ -964,6 +979,7 @@ export class BrowserManager {
       s._suspendTimer = null
     }
     s.savedUrl = ''
+    s.sidebarOpen = false
     this.hideCursor(sessionId)
     s.screencastActive = false
     s.lastFrame = null

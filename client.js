@@ -598,6 +598,7 @@ window.__ModuleLoader__.load({
       apply: function (ctx) {
         function register(svc) {
           if (!svc || typeof svc.registerTab !== 'function') return;
+          var ctrlWsRef = { ws: null };
           ctx.effect(function () {
             return svc.registerTab({
               id: 'ai-browser',
@@ -606,7 +607,13 @@ window.__ModuleLoader__.load({
               icon: BrowserIcon,
               order: 45,
               single: true,
-              component: AiBrowserTab
+              component: AiBrowserTab,
+              onClose: function (_tab, scope) {
+                var sid = (scope && scope.sessionId) ? String(scope.sessionId) : '';
+                if (sid && ctrlWsRef.ws && ctrlWsRef.ws.readyState === 1) {
+                  try { ctrlWsRef.ws.send(JSON.stringify({ type: 'sidebar-closed', sessionId: sid })); } catch (e) {}
+                }
+              }
             });
           }, 'dsh-ai-browser: register sidebar tab');
 
@@ -651,6 +658,7 @@ window.__ModuleLoader__.load({
               function connectCtrl() {
                 if (disposed) return;
                 ws = new WebSocket(buildWsUrl({ role: 'control' }));
+                ctrlWsRef.ws = ws;
                 ws.onopen = function () { retryMs = 1000; };
                 ws.onmessage = function (ev) {
                   var msg;

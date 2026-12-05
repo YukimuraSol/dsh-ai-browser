@@ -175,6 +175,13 @@ export function apply(ctx, config = {}) {
 
         if (role === 'control') {
           manager.addControlClient(client)
+          ws.on('message', (raw) => {
+            let msg
+            try { msg = JSON.parse(String(raw)) } catch { return }
+            if (msg && msg.type === 'sidebar-closed' && msg.sessionId) {
+              manager.setSidebarClosed(msg.sessionId)
+            }
+          })
           ws.on('close', () => {
             manager.removeControlClient(client)
           })
