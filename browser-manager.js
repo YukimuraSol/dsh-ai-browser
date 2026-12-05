@@ -885,12 +885,17 @@ export class BrowserManager {
           await this.setViewportMode('custom', opts.viewport)
         }
       }
+      const existingTs = (opts.pageId ? this._getTabState(s, opts.pageId) : null) || this._getActiveTabState(s) || this._newTabState(s, opts.pageId)
+      if (!s.activePageId && !opts.fromUi) s.activePageId = existingTs.pageId
+      if (!opts.fromUi) {
+        existingTs.sidebarOpen = true
+      }
       const page = await this.ensureStarted(sessionId, {
-        pageId: opts.pageId,
+        pageId: existingTs.pageId,
         skipRestoreUrl: true,
         fromUi: !!opts.fromUi
       })
-      const ts = (opts.pageId ? this._getTabState(s, opts.pageId) : null) || this._getActiveTabState(s)
+      const ts = existingTs
       if (!opts.fromUi && ts) {
         this.notifyAutoOpen(sessionId, ts.pageId)
       }
