@@ -614,6 +614,37 @@ window.__ModuleLoader__.load({
               var ws = null;
               var timer = 0;
               var retryMs = 1000;
+              var pendingAutoOpens = Object.create(null);
+
+              function tryOpenForSession(sid, attempt) {
+                if (disposed || !pendingAutoOpens[sid]) return;
+                var snap = typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
+                if (snap && snap.sessionId && snap.sessionId !== sid) return;
+                setTimeout(function () {
+                  if (disposed || !pendingAutoOpens[sid]) return;
+                  var cur = typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
+                  if (cur && cur.sessionId && cur.sessionId !== sid) return;
+                  try {
+                    svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: true }, { sessionId: sid });
+                    delete pendingAutoOpens[sid];
+                  } catch (e) {
+                    if ((attempt || 0) < 5) {
+                      setTimeout(function () { tryOpenForSession(sid, (attempt || 0) + 1); }, 250);
+                    }
+                  }
+                }, 150);
+              }
+
+              var unsubState = typeof svc.subscribeState === 'function'
+                ? svc.subscribeState(function () {
+                    var snap = typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
+                    var curSid = snap && snap.sessionId ? String(snap.sessionId) : '';
+                    if (curSid && pendingAutoOpens[curSid]) {
+                      tryOpenForSession(curSid, 0);
+                    }
+                  })
+                : null;
+
               function connectCtrl() {
                 if (disposed) return;
                 ws = new WebSocket(buildWsUrl({ role: 'control' }));
@@ -622,9 +653,9 @@ window.__ModuleLoader__.load({
                   var msg;
                   try { msg = JSON.parse(ev.data); } catch (e) { return; }
                   if (msg && msg.type === 'auto-open' && msg.sessionId) {
-                    try {
-                      svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: true }, { sessionId: String(msg.sessionId) });
-                    } catch (e) {}
+                    var sid = String(msg.sessionId);
+                    pendingAutoOpens[sid] = true;
+                    tryOpenForSession(sid, 0);
                   }
                 };
                 ws.onclose = function () {
@@ -638,6 +669,7 @@ window.__ModuleLoader__.load({
               return function () {
                 disposed = true;
                 clearTimeout(timer);
+                if (typeof unsubState === 'function') { try { unsubState(); } catch (e) {} }
                 if (ws) { try { ws.close(); } catch (e) {} }
               };
             }, 'dsh-ai-browser: control auto-open socket');
