@@ -9,3 +9,6 @@ __pycache__/
 *.log
 ai-browser-profile/
 ai-browser-shots/
+
+*.drawio.bkp
+.\$*.bkp
