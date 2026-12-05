@@ -121,6 +121,7 @@ window.__ModuleLoader__.load({
       var pendingFrameRef = useRef(null);
       var rafScheduledRef = useRef(false);
       var cursorTimerRef = useRef(0);
+      var autoStartedRef = useRef(false);
 
       var _c = useState({ visible: false, x: 0, y: 0, label: '', mode: 'thinking', rippleKey: 0 });
       var cursor = _c[0];
@@ -144,6 +145,8 @@ window.__ModuleLoader__.load({
       var _u = useState('http://starfallmiracle.top:8765/');
       var urlInput = _u[0];
       var setUrlInput = _u[1];
+      var urlInputRef = useRef(urlInput);
+      urlInputRef.current = urlInput;
 
       var stateRef = useRef(st);
       stateRef.current = st;
@@ -162,6 +165,7 @@ window.__ModuleLoader__.load({
         var retryMs = 800;
         setCursor({ visible: false, x: 0, y: 0, label: '', mode: 'thinking', rippleKey: 0 });
         lastFollowRef.current = { w: 0, h: 0 };
+        autoStartedRef.current = false;
 
         function connect() {
           if (disposed) return;
@@ -233,6 +237,12 @@ window.__ModuleLoader__.load({
                   send({ type: 'viewport', mode: 'follow', width: sw, height: sh, initOnly: true });
                 }
               }
+              if (!msg.running && !msg.aiBusy && visibleRef.current && !autoStartedRef.current) {
+                autoStartedRef.current = true;
+                var initUrl = String(urlInputRef.current || '').trim();
+                if (initUrl) send({ type: 'goto', url: initUrl });
+                else send({ type: 'start' });
+              }
               if (msg.aiBusy) {
                 clearTimeout(cursorTimerRef.current);
               }
@@ -299,6 +309,12 @@ window.__ModuleLoader__.load({
       // Sync tab visibility so screencast pauses when hidden
       useEffect(function () {
         send({ type: 'visibility', visible: visible });
+        if (visible && stateRef.current.connected && !stateRef.current.running && !stateRef.current.aiBusy && !autoStartedRef.current) {
+          autoStartedRef.current = true;
+          var initUrl2 = String(urlInputRef.current || '').trim();
+          if (initUrl2) send({ type: 'goto', url: initUrl2 });
+          else send({ type: 'start' });
+        }
       }, [visible]);
 
       // ResizeObserver for "follow" viewport mode: only user-dragged size changes update global viewport
@@ -507,14 +523,14 @@ window.__ModuleLoader__.load({
               gap: '10px'
             }
           },
-            h('div', { style: { fontSize: '14px', fontWeight: 600 } }, 'AI 浏览器尚未启动'),
-            h('div', { style: { fontSize: '12px', opacity: 0.72 } }, '在上方输入网址回车，或点击下方按钮启动持久化 Chromium'),
+            h('div', { style: { fontSize: '14px', fontWeight: 600 } }, st.connected ? '正在启动并加载页面…' : '正在连接 AI 浏览器…'),
+            h('div', { style: { fontSize: '12px', opacity: 0.72 } }, '在上方输入网址回车，或点击下方按钮重试'),
             h('button', {
               type: 'button',
               className: 'dsh-ab-btn active',
               style: { padding: '7px 14px', fontSize: '13px', borderRadius: '8px' },
               onClick: function () { send({ type: 'goto', url: urlInput || 'http://starfallmiracle.top:8765/' }); }
-            }, '启动并打开')
+            }, '重新加载')
           ) : h('div', {
             className: 'dsh-ab-stage-wrap',
             style: {

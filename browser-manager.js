@@ -50,6 +50,8 @@ export class BrowserManager {
     this.sessions = new Map()
     /** @type {Set<{ send: (obj: any) => void }>} */
     this.controlClients = new Set()
+    /** @type {Set<string>} */
+    this._pendingAutoOpens = new Set()
 
     // Single global viewport state shared across all sessions
     this.viewportMode = options.defaultViewportMode || 'follow'
@@ -184,6 +186,12 @@ export class BrowserManager {
 
   addControlClient(client) {
     this.controlClients.add(client)
+    if (this._pendingAutoOpens.size > 0) {
+      for (const sid of this._pendingAutoOpens) {
+        try { client.send({ type: 'auto-open', sessionId: sid }) } catch {}
+      }
+      this._pendingAutoOpens.clear()
+    }
   }
 
   removeControlClient(client) {
@@ -193,6 +201,10 @@ export class BrowserManager {
   notifyAutoOpen(sessionId) {
     const sid = String(sessionId || '__default__')
     if (!sid || sid === '__default__') return
+    if (this.controlClients.size === 0) {
+      this._pendingAutoOpens.add(sid)
+      return
+    }
     for (const c of this.controlClients) {
       try { c.send({ type: 'auto-open', sessionId: sid }) } catch {}
     }
