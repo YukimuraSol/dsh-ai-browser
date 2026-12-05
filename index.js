@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { WebSocketServer } from 'ws'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BrowserManager } from './browser-manager.js'
+import { isLocalOrigin } from './origin-policy.js'
 
 export const name = 'dsh-ai-browser'
 export const inject = ['tools', 'webServer']
@@ -24,18 +25,6 @@ function sessionIdOf(agent) {
   if (agent && agent.session && agent.session.id) return String(agent.session.id)
   if (agent && agent.id) return String(agent.id)
   return '__default__'
-}
-
-function isLocalOrigin(req) {
-  const host = String(req.headers.host || '')
-  const origin = String(req.headers.origin || '')
-  if (!origin) return true
-  try {
-    const u = new URL(origin)
-    return u.host === host || u.hostname === '127.0.0.1' || u.hostname === 'localhost'
-  } catch {
-    return false
-  }
 }
 
 function writeJson(res, status, data) {

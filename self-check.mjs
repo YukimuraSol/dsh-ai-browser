@@ -3,6 +3,7 @@ import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BrowserManager } from './browser-manager.js'
+import { isLocalOrigin } from './origin-policy.js'
 
 async function run() {
   const tempProfile = join(tmpdir(), `dsh-ai-browser-prof-${Date.now()}`)
@@ -42,6 +43,24 @@ async function run() {
   const pageIdB1 = mgr.addClient('sessionB', null, clientB)
 
   try {
+    console.log('0. Testing WebSocket origin policy (Desktop shell vs remote page)...')
+    const originCases = [
+      [{ host: '127.0.0.1:4000' }, true, 'no Origin (non-browser client)'],
+      [{ host: '127.0.0.1:4000', origin: 'http://127.0.0.1:4000' }, true, 'same loopback host'],
+      [{ host: '127.0.0.1:4000', origin: 'http://localhost:4000' }, true, 'localhost origin'],
+      [{ host: '127.0.0.1:61108', origin: 'app://dsh' }, true, 'Desktop app:// origin on loopback Host'],
+      [{ host: '127.0.0.1:61108', origin: 'file://' }, true, 'Desktop file:// origin on loopback Host'],
+      [{ host: '127.0.0.1:61108', origin: 'null' }, true, 'Desktop null origin on loopback Host'],
+      [{ host: 'evil.example.com', origin: 'app://dsh' }, false, 'app:// origin from a remote Host'],
+      [{ host: 'evil.example.com', origin: 'null' }, false, 'null origin from a remote Host'],
+      [{ host: '127.0.0.1:4000', origin: 'https://evil.example.com' }, false, 'remote page origin'],
+      [{ host: '127.0.0.1:4000', origin: 'not a url' }, false, 'unparsable origin']
+    ]
+    for (const [headers, want, label] of originCases) {
+      assert.equal(isLocalOrigin({ headers }), want, 'origin policy: ' + label)
+    }
+    console.log('   OK origin policy verified (' + originCases.length + ' cases)')
+
     console.log('1. Opening live page in sessionA + auto-open push...')
     const openedA = await mgr.open('sessionA', 'http://starfallmiracle.top:8765/', { viewport: 'desktop' })
     assert.equal(openedA.viewport.width, 1440)

@@ -1,6 +1,6 @@
 {
   "name": "dsh-ai-browser",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "Playwright/CDP real browser sidebar tab for DSH web with live screencast, manual takeover, dual viewport modes, and PTC-friendly batch Locator tools.",
   "license": "MIT",
@@ -15,6 +15,7 @@
     "index.js",
     "client.js",
     "browser-manager.js",
+    "origin-policy.js",
     "cordis.patch.yml",
     "README.md",
     "技术文档.md"
