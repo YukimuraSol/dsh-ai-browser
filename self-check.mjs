@@ -100,6 +100,13 @@ async function run() {
     await mgr.manageControl('sessionA', 'viewport', { viewport: 'follow' })
     await mgr.setViewportMode('follow', { width: 820, height: 700 })
     assert.equal(mgr.viewport.width, 820)
+    // Hidden client's delayed resize must not overwrite the global viewport
+    mgr.setClientVisible('sessionB', clientB, false)
+    const ignored = await mgr.setViewportMode('follow', { width: 640, height: 520 }, { client: clientB })
+    assert.equal(ignored.ignored, 'hidden-client')
+    assert.equal(mgr.viewport.width, 820)
+    assert.equal(mgr.viewport.height, 700)
+    mgr.setClientVisible('sessionB', clientB, true)
     // L1 closes tab -> keep 820x700
     mgr.removeClient('sessionA', clientA)
     await mgr.setSidebarClosed('sessionA', pageIdA1)

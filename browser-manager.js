@@ -749,6 +749,9 @@ export class BrowserManager {
   }
 
   async setViewportMode(mode, customSize, opts = {}) {
+    if (opts.client && opts.client.visible === false) {
+      return { ...this.viewport, mode: this.viewportMode, ignored: 'hidden-client' }
+    }
     if (mode === 'desktop' || mode === 'mobile' || mode === 'follow') {
       this.viewportMode = mode
     }

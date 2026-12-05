@@ -206,7 +206,7 @@ export function apply(ctx, config = {}) {
             } else if (msg.type === 'nav') {
               await manager.navigateNav(sid, boundPageId, msg.action)
             } else if (msg.type === 'viewport') {
-              await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height }, { initOnly: !!msg.initOnly })
+              await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height }, { initOnly: !!msg.initOnly, client })
             } else if (msg.type === 'takeover') {
               manager.setTakeover(sid, !!msg.enabled)
             } else if (msg.type === 'input') {

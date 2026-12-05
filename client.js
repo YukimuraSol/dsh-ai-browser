@@ -347,6 +347,7 @@ window.__ModuleLoader__.load({
           if (!visibleRef.current) return;
           clearTimeout(resizeTimerRef.current);
           resizeTimerRef.current = setTimeout(function () {
+            if (!visibleRef.current || stateRef.current.viewportMode !== 'follow') return;
             var r = stage.getBoundingClientRect();
             var w = Math.round(r.width);
             var h2 = Math.round(r.height);
