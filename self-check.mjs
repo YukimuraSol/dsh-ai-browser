@@ -74,18 +74,27 @@ async function run() {
     assert.ok(closeTabCount >= 1, 'tab_close should emit close-tab')
     console.log('   OK sessionA/sessionB isolated & multi-tab focus/close verified')
 
-    console.log('4. Taking interactive snapshot & batch PTC act on sessionA...')
+    console.log('4. Taking interactive snapshot (modal-first) & batch PTC act (fast-fail throw) on sessionA...')
     const snap = await mgr.snapshot('sessionA')
     assert.ok(snap.items.length > 0, 'Expected interactive items in snapshot')
     JSON.stringify(snap)
     await mgr.act('sessionA', [{ action: 'click', text: '登录' }])
+    const modalSnap = await mgr.snapshot('sessionA', { maxItems: 10 })
+    assert.ok(modalSnap.items.some((i) => i.inModal), 'Modal items should be prioritized in snapshot')
+    let actThrew = false
+    try {
+      await mgr.act('sessionA', [{ action: 'click', selector: '#non-existent-btn-xyz', timeoutMs: 600 }])
+    } catch (err) {
+      actThrew = /browser_act step #0/i.test(err.message)
+    }
+    assert.ok(actThrew, 'browser_act should throw on failed step when stopOnError !== false')
     const actRes = await mgr.act('sessionA', [
-      { action: 'click', selector: '.btn-close, [aria-label="关闭"], button:has-text("取消")', stopOnError: false },
+      { action: 'click', selector: '.btn-close, [aria-label="关闭"], #btnSrvCmdPinClose, button:has-text("取消")', stopOnError: false, timeoutMs: 1200 },
       { action: 'wait', ms: 200 },
       { action: 'box', selector: 'body' }
     ])
     assert.equal(actRes.results.length, 3)
-    console.log('   OK snapshot & batch act verified')
+    console.log('   OK modal-first snapshot & fast-fail batch act verified')
 
     console.log('5. Testing multi-sidebar viewport conflict & follow->desktop degradation...')
     await mgr.manageControl('sessionA', 'viewport', { viewport: 'follow' })

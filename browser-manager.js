@@ -337,8 +337,9 @@ export class BrowserManager {
     }
     s.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), mode, at: Date.now() }
     this._broadcastTab(ts, { type: 'cursor', pageId: ts.pageId, visible: true, x: cx, y: cy, label: s.aiCursor.label, mode, ripple: !!ripple })
-    if (glideWait && dist > 14 && this._isPageAlive(ts)) {
-      await ts.page.waitForTimeout(220)
+    const waitMs = glideWait === true ? 220 : (typeof glideWait === 'number' && glideWait > 0 ? glideWait : 0)
+    if (waitMs > 0 && dist > 14 && this._isPageAlive(ts)) {
+      await ts.page.waitForTimeout(waitMs)
     }
   }
 
@@ -959,11 +960,27 @@ export class BrowserManager {
           const cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\s+/).filter(Boolean).slice(0, 2)
           return el.tagName.toLowerCase() + (cls.length ? '.' + cls.join('.') : '')
         }
+        const isInModal = (el) => {
+          if (el.closest('dialog[open],[role="dialog"],[aria-modal="true"],.modal,.dialog,.auth-modal')) return true
+          let cur = el.parentElement
+          while (cur && cur !== document.body) {
+            const cs = getComputedStyle(cur)
+            const z = parseInt(cs.zIndex, 10)
+            if (cs.position === 'fixed' && Number.isFinite(z) && z >= 50) {
+              const r = cur.getBoundingClientRect()
+              if (r.width >= 200 && r.height >= 120) return true
+            }
+            cur = cur.parentElement
+          }
+          return false
+        }
         const nodes = document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="tab"],[role="link"],[tabindex]')
-        const items = []
+        const modalItems = []
+        const pageItems = []
         for (const el of nodes) {
-          if (items.length >= limit) break
           if (!isVisible(el)) continue
+          const inModal = isInModal(el)
+          if (!inModal && pageItems.length >= limit) continue
           const r = el.getBoundingClientRect()
           const text = (el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 80)
           const item = {
@@ -974,8 +991,14 @@ export class BrowserManager {
           }
           const roleAttr = el.getAttribute('role')
           if (roleAttr) item.role = roleAttr
-          items.push(item)
+          if (inModal) {
+            item.inModal = true
+            modalItems.push(item)
+          } else {
+            pageItems.push(item)
+          }
         }
+        const items = modalItems.concat(pageItems).slice(0, limit)
         return {
           title: document.title || '',
           url: location.href,
@@ -1015,33 +1038,36 @@ export class BrowserManager {
     return this._withAiLock(sessionId, `act (${steps.length} steps)`, async (s) => {
       const page = await this.ensureStarted(sessionId)
       const results = []
+      const glideMs = steps.length >= 3 ? 90 : 220
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i] || {}
         const action = String(step.action || '').trim()
-        const timeout = clampInt(step.timeoutMs, 500, 30000, 10000)
+        const timeout = clampInt(step.timeoutMs, 500, 30000, 4500)
         const t0 = Date.now()
         try {
           const targetDesc = String(step.text || step.name || step.selector || '').slice(0, 24)
           if (action === 'click') {
             if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
-              await this.emitCursor(sessionId, step.x, step.y, 'browser_act · 点击坐标', true, true, 'pointer')
+              await this.emitCursor(sessionId, step.x, step.y, 'browser_act · 点击坐标', true, glideMs, 'pointer')
               await page.mouse.click(step.x, step.y)
             } else {
               const loc = this._resolveLocator(page, step)
-              const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-              if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 点击 ${targetDesc}` : 'browser_act · 点击元素', true, true, 'pointer')
+              const b = await loc.boundingBox({ timeout })
+              if (!b) throw new Error(`Visible element not found for click: ${targetDesc || '(unknown)'}`)
+              await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 点击 ${targetDesc}` : 'browser_act · 点击元素', true, glideMs, 'pointer')
               await loc.click({ timeout })
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'fill') {
             const loc = this._resolveLocator(page, step)
-            const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 输入 ${targetDesc}` : 'browser_act · 输入文本', false, true, 'pointer')
+            const b = await loc.boundingBox({ timeout })
+            if (!b) throw new Error(`Visible element not found for fill: ${targetDesc || '(unknown)'}`)
+            await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 输入 ${targetDesc}` : 'browser_act · 输入文本', false, glideMs, 'pointer')
             await loc.fill(String(step.value ?? ''), { timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'press') {
             const key = String(step.key || 'Enter')
-            await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || this.viewport.height * 0.5, `browser_act · 按键 ${key}`, false, false, 'pointer')
+            await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || this.viewport.height * 0.5, `browser_act · 按键 ${key}`, false, 0, 'pointer')
             if (step.selector || step.role || step.text) {
               await this._resolveLocator(page, step).press(key, { timeout })
             } else {
@@ -1050,14 +1076,15 @@ export class BrowserManager {
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'hover') {
             const loc = this._resolveLocator(page, step)
-            const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 悬停 ${targetDesc}` : 'browser_act · 悬停元素', false, true, 'pointer')
+            const b = await loc.boundingBox({ timeout })
+            if (!b) throw new Error(`Visible element not found for hover: ${targetDesc || '(unknown)'}`)
+            await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 悬停 ${targetDesc}` : 'browser_act · 悬停元素', false, glideMs, 'pointer')
             await loc.hover({ timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
             const dy = Number(step.dy) || 400
-            await this.emitCursor(sessionId, this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? 'browser_act · 向下滚动' : 'browser_act · 向上滚动', false, true, 'pointer')
+            await this.emitCursor(sessionId, this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? 'browser_act · 向下滚动' : 'browser_act · 向上滚动', false, glideMs, 'pointer')
             if (step.selector) {
               await page.locator(step.selector).first().evaluate((el, d) => el.scrollBy(d.dx, d.dy), { dx, dy })
             } else {
@@ -1065,7 +1092,7 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'wait') {
-            await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 120, 'browser_act · 等待响应', false, false, 'pointer')
+            await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 120, 'browser_act · 等待响应', false, 0, 'pointer')
             if (step.selector || step.role || step.text) {
               const wantVisible = !step.state || step.state === 'visible'
               await this._resolveLocator(page, step, wantVisible).waitFor({ state: step.state || 'visible', timeout })
@@ -1076,12 +1103,12 @@ export class BrowserManager {
           } else if (action === 'box') {
             const loc = this._resolveLocator(page, step)
             const box = await loc.boundingBox({ timeout })
-            if (box) await this.emitCursor(sessionId, box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `browser_act · 测量 ${targetDesc}` : 'browser_act · 测量坐标', false, true, 'pointer')
+            if (box) await this.emitCursor(sessionId, box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `browser_act · 测量 ${targetDesc}` : 'browser_act · 测量坐标', false, glideMs, 'pointer')
             results.push({ index: i, action, ok: true, box, ms: Date.now() - t0 })
           } else if (action === 'text') {
             const loc = this._resolveLocator(page, step)
-            const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 读取 ${targetDesc}` : 'browser_act · 读取文本', false, true, 'pointer')
+            const b = await loc.boundingBox({ timeout })
+            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 读取 ${targetDesc}` : 'browser_act · 读取文本', false, glideMs, 'pointer')
             const text = await loc.innerText({ timeout })
             results.push({ index: i, action, ok: true, text: text.slice(0, 500), ms: Date.now() - t0 })
           } else {
@@ -1089,7 +1116,10 @@ export class BrowserManager {
           }
         } catch (err) {
           results.push({ index: i, action, ok: false, error: err.message, ms: Date.now() - t0 })
-          if (step.stopOnError !== false) break
+          if (step.stopOnError !== false) {
+            this.broadcastSessionStates(sessionId)
+            throw new Error(`browser_act step #${i} (${action}) failed: ${err.message}`)
+          }
         }
       }
       this.broadcastSessionStates(sessionId)

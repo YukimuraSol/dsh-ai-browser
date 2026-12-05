@@ -322,10 +322,11 @@ export function apply(ctx, config = {}) {
           additionalProperties: false,
           properties: {
             action: { type: 'string', required: true, description: 'click | fill | press | hover | scroll | wait | box | text' },
-            selector: { type: 'string', description: 'CSS selector for Locator.' },
+            selector: { type: 'string', description: 'CSS selector for Locator (also works with action="scroll" to scroll a nested container).' },
             role: { type: 'string', description: 'ARIA role for getByRole.' },
             name: { type: 'string', description: 'Accessible name paired with role.' },
             text: { type: 'string', description: 'Text for getByText.' },
+            exact: { type: 'boolean', description: 'Exact text match when using text locator.' },
             value: { type: 'string', description: 'Input text for fill.' },
             key: { type: 'string', description: 'Key name for press (e.g. Enter, Escape).' },
             dx: { type: 'number', description: 'Horizontal scroll delta for scroll.' },
@@ -333,7 +334,8 @@ export function apply(ctx, config = {}) {
             ms: { type: 'number', description: 'Delay milliseconds for wait.' },
             x: { type: 'number', description: 'Optional viewport X coordinate for click.' },
             y: { type: 'number', description: 'Optional viewport Y coordinate for click.' },
-            timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 10000).' }
+            timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 4500).' },
+            stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Set false to continue and return partial results.' }
           }
         }
       }
