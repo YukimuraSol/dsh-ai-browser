@@ -1,11 +1,9 @@
 /**
  * dsh-ai-browser — host half.
  *
- * Owns a persistent Playwright/Chromium instance, streams live CDP screencast
- * frames over /ai-browser/ws to the dsh-better-sidebar tab, forwards manual
- * mouse/wheel/keyboard input back via CDP, and registers PTC-friendly Locator
- * agent tools (browser_open, browser_snapshot, browser_act, browser_screenshot,
- * browser_close).
+ * Owns one persistent Playwright/Chromium instance per DSH host, isolates tabs
+ * and live streams per sessionId, pushes auto-open events to control clients,
+ * forwards manual input via CDP, and binds 6 agent tools to exec.agent.session.id.
  */
 import { join } from 'node:path'
 import { WebSocketServer } from 'ws'
@@ -20,6 +18,12 @@ const HEALTH_PATH = '/ai-browser/health'
 
 function resolveDshHome() {
   return process.env.DSH_HOME || process.cwd()
+}
+
+function sessionIdOf(agent) {
+  if (agent && agent.session && agent.session.id) return String(agent.session.id)
+  if (agent && agent.id) return String(agent.id)
+  return '__default__'
 }
 
 function isLocalOrigin(req) {
@@ -60,40 +64,65 @@ export function apply(ctx, config = {}) {
   }, 'dsh-ai-browser: dispose browser manager')
 
   if (typeof ctx.on === 'function') {
-    const runningAgents = new Set()
-    let activeTools = 0
+    const activeToolsBySession = new Map()
+    const streamPhaseBySession = new Map()
 
     ctx.on('agent/status', ({ agent, status }) => {
-      const id = agent && (agent.id || agent)
+      const sid = sessionIdOf(agent)
       if (status === 'running') {
-        if (id) runningAgents.add(id)
+        streamPhaseBySession.delete(sid)
+        manager.setAgentRunning(sid, true)
       } else if (status === 'idle') {
-        if (id) runningAgents.delete(id)
-        if (runningAgents.size === 0) {
-          activeTools = 0
-          manager.hideCursor()
-        }
+        activeToolsBySession.delete(sid)
+        streamPhaseBySession.delete(sid)
+        manager.setAgentRunning(sid, false)
       }
     }, { global: true })
 
     ctx.on('tools/pre-execute', (exec, next) => {
-      activeTools++
+      const sid = sessionIdOf(exec && exec.agent)
+      activeToolsBySession.set(sid, (activeToolsBySession.get(sid) || 0) + 1)
+      streamPhaseBySession.delete(sid)
       const toolName = exec && exec.name ? String(exec.name) : ''
-      if (toolName && !toolName.startsWith('browser_') && manager.aiCursor.visible && !manager.aiBusy && !manager.humanTakeover) {
-        const x = manager.aiCursor.x || Math.round(manager.viewport.width / 2)
-        const y = manager.aiCursor.y || 90
-        manager.emitCursor(x, y, `调用 ${toolName}`, false, false, 'pointer').catch(() => {})
+      if (toolName && !toolName.startsWith('browser_')) {
+        const st = manager.getState(sid)
+        if (st.running && st.agentRunning && !st.humanTakeover) {
+          manager.emitCursor(sid, st.viewport.width * 0.5, 90, `调用 ${toolName}`, false, false, 'pointer').catch(() => {})
+        }
       }
       return next()
     }, { global: true })
 
-    ctx.on('tools/result', () => {
-      activeTools = Math.max(0, activeTools - 1)
+    ctx.on('tools/result', (exec) => {
+      const sid = sessionIdOf(exec && exec.agent)
+      const cur = activeToolsBySession.get(sid) || 0
+      if (cur <= 1) activeToolsBySession.delete(sid)
+      else activeToolsBySession.set(sid, cur - 1)
     }, { global: true })
 
-    ctx.on('agent/assistant-stream', ({ frame }) => {
-      if (frame && frame.type === 'start' && !manager.aiBusy && activeTools === 0) {
-        manager.emitThinking()
+    ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      if (!frame || frame.type !== 'chunk' || !frame.chunk) return
+      const sid = sessionIdOf(agent)
+      if ((activeToolsBySession.get(sid) || 0) > 0) return
+      const st = manager.getState(sid)
+      if (!st.running || !st.agentRunning || st.aiBusy || st.humanTakeover) return
+
+      const chunk = frame.chunk
+      const ctype = chunk.type
+      if (ctype === 'reasoning-delta' || (ctype === 'block-start' && chunk.blockType === 'reasoning')) {
+        if (streamPhaseBySession.get(sid) === 'reasoning') return
+        streamPhaseBySession.set(sid, 'reasoning')
+        manager.emitReasoning(sid)
+      } else if (ctype === 'tool-call-delta') {
+        const tag = chunk.name ? `准备调用 ${chunk.name}` : '准备调用工具…'
+        const key = `tool:${tag}`
+        if (streamPhaseBySession.get(sid) === key) return
+        streamPhaseBySession.set(sid, key)
+        manager.emitCursor(sid, st.viewport.width * 0.5, 90, tag, false, false, 'pointer').catch(() => {})
+      } else if (ctype === 'text-delta' || (ctype === 'block-start' && chunk.blockType === 'text')) {
+        if (streamPhaseBySession.get(sid) === 'text') return
+        streamPhaseBySession.set(sid, 'text')
+        manager.emitCursor(sid, st.viewport.width * 0.5, 90, '输出回复…', false, false, 'pointer').catch(() => {})
       }
     }, { global: true })
   }
@@ -103,11 +132,16 @@ export function apply(ctx, config = {}) {
     kind: 'exact',
     path: HEALTH_PATH,
     handler: (req, res) => {
-      writeJson(res, 200, { ok: true, service: name, ...manager.getState() })
+      let sid = '__default__'
+      try {
+        const u = new URL(req.url || '/', 'http://127.0.0.1')
+        sid = u.searchParams.get('sessionId') || '__default__'
+      } catch {}
+      writeJson(res, 200, { ok: true, service: name, ...manager.getState(sid) })
     }
   }), 'dsh-ai-browser: health route')
 
-  // Live screencast + input WebSocket upgrade
+  // Live screencast + input + control WebSocket upgrade
   const wss = new WebSocketServer({ noServer: true })
   ctx.effect(() => () => {
     try { wss.close() } catch {}
@@ -121,6 +155,14 @@ export function apply(ctx, config = {}) {
         return
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
+        let role = 'tab'
+        let sid = '__default__'
+        try {
+          const u = new URL(req.url || '/', 'http://127.0.0.1')
+          role = u.searchParams.get('role') || 'tab'
+          sid = u.searchParams.get('sessionId') || '__default__'
+        } catch {}
+
         const client = {
           visible: true,
           send(obj) {
@@ -130,28 +172,37 @@ export function apply(ctx, config = {}) {
             if (ws.readyState === 1) ws.send(buf, { binary: true })
           }
         }
-        manager.addClient(client)
+
+        if (role === 'control') {
+          manager.addControlClient(client)
+          ws.on('close', () => {
+            manager.removeControlClient(client)
+          })
+          return
+        }
+
+        manager.addClient(sid, client)
 
         ws.on('message', async (raw) => {
           let msg
           try { msg = JSON.parse(String(raw)) } catch { return }
           try {
             if (msg.type === 'visibility') {
-              manager.setClientVisible(client, !!msg.visible)
+              manager.setClientVisible(sid, client, !!msg.visible)
             } else if (msg.type === 'start') {
-              await manager.ensureStarted()
+              await manager.ensureStarted(sid)
             } else if (msg.type === 'goto' && msg.url) {
-              await manager.open(msg.url)
+              await manager.open(sid, msg.url, { fromUi: true })
             } else if (msg.type === 'nav') {
-              await manager.navigateNav(msg.action)
+              await manager.navigateNav(sid, msg.action)
             } else if (msg.type === 'viewport') {
-              await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height })
+              await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height }, { initOnly: !!msg.initOnly })
             } else if (msg.type === 'takeover') {
-              manager.setTakeover(!!msg.enabled)
+              manager.setTakeover(sid, !!msg.enabled)
             } else if (msg.type === 'input') {
-              await manager.handleInput(msg)
+              await manager.handleInput(sid, msg)
             } else if (msg.type === 'close') {
-              await manager.close()
+              await manager.closeSession(sid)
             }
           } catch (err) {
             client.send({ type: 'error', message: err && err.message ? err.message : String(err) })
@@ -159,13 +210,13 @@ export function apply(ctx, config = {}) {
         })
 
         ws.on('close', () => {
-          manager.removeClient(client)
+          manager.removeClient(sid, client)
         })
       })
     }
   }), 'dsh-ai-browser: screencast WebSocket')
 
-  // --- PTC-friendly Agent Tools ---
+  // --- PTC-friendly Agent Tools (bound per calling agent session) ---
 
   const cleanJson = (v) => JSON.parse(JSON.stringify(v))
   const jsonOutput = {
@@ -180,18 +231,18 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_status',
-    description: 'Check whether the built-in DSH AI browser is running, its current URL, title, viewport, open tabs, and whether human takeover mode is active (does not launch the browser if closed).',
+    description: 'Check whether the built-in DSH AI browser has active tabs for this session, its current URL, title, global viewport mode/size, open tabs of this session, and whether human takeover mode is active (does not launch the browser if closed).',
     timeoutMs: 10000,
     parameters: {},
     output: jsonOutput,
-    execute: async () => {
-      return cleanJson(await manager.getStatus())
+    execute: async (_args, exec) => {
+      return cleanJson(await manager.getStatus(sessionIdOf(exec && exec.agent)))
     }
   }))
 
   ctx.tools.register(defineTool({
     name: 'browser_control',
-    description: 'Manage DSH AI browser viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — desktop/mobile work even when the sidebar is closed; follow auto-downgrades to desktop when closed), manage tabs ("tab_list" | "tab_switch" | "tab_new" | "tab_close"), or close the browser ("close").',
+    description: 'Manage DSH AI browser global viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — all 3 modes remain switchable even when all sidebars are closed; "follow" degrades to 1440x900 when no sidebar is open), manage this session\'s tabs ("tab_list" | "tab_switch" | "tab_new" | "tab_close"), or close this session\'s browser tabs ("close").',
     timeoutMs: 15000,
     parameters: {
       action: { type: 'string', required: true, description: 'viewport | tab_list | tab_switch | tab_new | tab_close | close' },
@@ -201,8 +252,8 @@ export function apply(ctx, config = {}) {
       index: { type: 'number', description: '0-based tab index for "tab_switch" or "tab_close".' }
     },
     output: jsonOutput,
-    execute: async (args) => {
-      return cleanJson(await manager.manageControl(args.action, {
+    execute: async (args, exec) => {
+      return cleanJson(await manager.manageControl(sessionIdOf(exec && exec.agent), args.action, {
         viewport: args.viewport,
         width: args.width,
         height: args.height,
@@ -213,7 +264,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_open',
-    description: 'Open or navigate the built-in DSH AI browser to a URL. Optionally set viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844, or custom {width, height}).',
+    description: 'Open or navigate this session\'s tab in the built-in DSH AI browser to a URL (automatically opens the AI browser sidebar for this session). Optionally set viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844, or custom {width, height}).',
     timeoutMs: 30000,
     parameters: {
       url: { type: 'string', required: true, description: 'Target URL to open.' },
@@ -222,25 +273,25 @@ export function apply(ctx, config = {}) {
       height: { type: 'number', description: 'Optional custom viewport height (used together with width).' }
     },
     output: jsonOutput,
-    execute: async (args) => {
+    execute: async (args, exec) => {
       const vp = (args.width && args.height)
         ? { width: args.width, height: args.height }
         : args.viewport
-      return cleanJson(await manager.open(args.url, { viewport: vp }))
+      return cleanJson(await manager.open(sessionIdOf(exec && exec.agent), args.url, { viewport: vp }))
     }
   }))
 
   ctx.tools.register(defineTool({
     name: 'browser_snapshot',
-    description: 'Inspect the current page in the DSH AI browser: returns URL, title, viewport, scroll position, and a compact list of visible interactive elements with CSS selectors and bounding boxes.',
+    description: 'Inspect the current page of this session in the DSH AI browser: returns URL, title, viewport, scroll position, and a compact list of visible interactive elements with CSS selectors and bounding boxes.',
     timeoutMs: 20000,
     parameters: {
       maxItems: { type: 'number', description: 'Max interactive elements to return (default 120, max 300).' },
       includeScreenshot: { type: 'boolean', description: 'Also save a PNG screenshot and return its file path.' }
     },
     output: jsonOutput,
-    execute: async (args) => {
-      return cleanJson(await manager.snapshot({
+    execute: async (args, exec) => {
+      return cleanJson(await manager.snapshot(sessionIdOf(exec && exec.agent), {
         maxItems: args.maxItems,
         includeScreenshot: !!args.includeScreenshot
       }))
@@ -249,7 +300,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_act',
-    description: 'Execute one or a batch of Playwright Locator browser actions in a single call (ideal for PTC mode). Supported step actions: click, fill, press, hover, scroll, wait, box, text.',
+    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, press, hover, scroll, wait, box, text.',
     timeoutMs: 60000,
     parameters: {
       steps: {
@@ -278,22 +329,22 @@ export function apply(ctx, config = {}) {
       }
     },
     output: jsonOutput,
-    execute: async (args) => {
-      return cleanJson(await manager.act(args.steps))
+    execute: async (args, exec) => {
+      return cleanJson(await manager.act(sessionIdOf(exec && exec.agent), args.steps))
     }
   }))
 
   ctx.tools.register(defineTool({
     name: 'browser_screenshot',
-    description: 'Capture a PNG screenshot of the current page in the DSH AI browser and return its saved file path.',
+    description: 'Capture a PNG screenshot of this session\'s current page in the DSH AI browser and return its saved file path.',
     timeoutMs: 20000,
     parameters: {
       fullPage: { type: 'boolean', description: 'Capture full scrollable page instead of viewport only.' },
       path: { type: 'string', description: 'Optional custom output PNG file path.' }
     },
     output: jsonOutput,
-    execute: async (args) => {
-      return cleanJson(await manager.screenshot({ fullPage: !!args.fullPage, path: args.path }))
+    execute: async (args, exec) => {
+      return cleanJson(await manager.screenshot(sessionIdOf(exec && exec.agent), { fullPage: !!args.fullPage, path: args.path }))
     }
   }))
 }

@@ -43,185 +43,275 @@ export class BrowserManager {
     this.maxFps = clampInt(options.maxFps, 1, 30, 15)
 
     this.context = null
-    this.page = null
-    this.cdp = null
     this._launchPromise = null
+    this._claimedPages = new WeakSet()
 
+    /** @type {Map<string, any>} */
+    this.sessions = new Map()
+    /** @type {Set<{ send: (obj: any) => void }>} */
+    this.controlClients = new Set()
+
+    // Single global viewport state shared across all sessions
     this.viewportMode = options.defaultViewportMode || 'follow'
-    this.viewport = { width: 1280, height: 800 }
     this.followSize = { width: 960, height: 760 }
-
-    this.aiBusy = false
-    this.aiAction = ''
-    this.humanTakeover = false
-    this.aiCursor = { visible: false, x: 0, y: 0, label: '', mode: 'thinking', at: 0 }
-
-    this.screencastActive = false
-    this._lastFrameAt = 0
-    this._lastPointerAt = 0
-    this._thinkingTimer = null
-    this._restoreFollowOnVisible = false
-    this.lastFrame = null
-
-    /** @type {Set<{ send: (obj: any) => void, sendBinary?: (buf: Buffer) => void, visible: boolean }>} */
-    this.clients = new Set()
-    this._setupPageListeners = this._setupPageListeners.bind(this)
+    this._hasFollowSize = false
+    this.viewport = this._resolveViewport()
   }
 
-  getState() {
+  _getSession(sessionId) {
+    const sid = String(sessionId || '__default__')
+    let s = this.sessions.get(sid)
+    if (!s) {
+      s = {
+        id: sid,
+        pages: [],
+        activePage: null,
+        cdp: null,
+        screencastActive: false,
+        _lastFrameAt: 0,
+        lastFrame: null,
+        clients: new Set(),
+        aiBusy: false,
+        aiAction: '',
+        humanTakeover: false,
+        agentRunning: false,
+        aiCursor: { visible: false, x: 0, y: 0, label: '', mode: 'thinking', at: 0 },
+        _lastPointerAt: 0,
+        _thinkingTimer: null,
+        _startPromise: null
+      }
+      this.sessions.set(sid, s)
+    }
+    return s
+  }
+
+  _alivePages(s) {
+    s.pages = s.pages.filter((p) => p && !p.isClosed())
+    return s.pages
+  }
+
+  getOpenSidebarCount() {
+    let count = 0
+    for (const s of this.sessions.values()) {
+      for (const c of s.clients) {
+        if (c.visible) count++
+      }
+    }
+    return count
+  }
+
+  _resolveViewport() {
+    if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
+    if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
+    if (this.viewportMode === 'custom') return { ...this.viewport }
+    // follow mode: keep viewportMode === 'follow', degrade effective size to desktop when 0 sidebars are open
+    if (this.getOpenSidebarCount() === 0) {
+      return { ...VIEWPORT_PRESETS.desktop }
+    }
+    return {
+      width: clampInt(this.followSize.width, 320, 2560, 960),
+      height: clampInt(this.followSize.height, 240, 1600, 760)
+    }
+  }
+
+  getState(sessionId = '__default__') {
+    const s = this._getSession(sessionId)
+    const pages = this._alivePages(s)
     let url = 'about:blank'
-    let title = ''
     try {
-      if (this.page && !this.page.isClosed()) {
-        url = this.page.url() || 'about:blank'
+      if (s.activePage && !s.activePage.isClosed()) {
+        url = s.activePage.url() || 'about:blank'
       }
     } catch {}
-    const pages = this.context ? this.context.pages().filter((p) => !p.isClosed()) : []
+    const openSidebarCount = this.getOpenSidebarCount()
     return {
-      running: !!(this.context && this.page && !this.page.isClosed()),
+      sessionId: s.id,
+      running: !!(this.context && s.activePage && !s.activePage.isClosed()),
       url,
-      title,
+      title: '',
       tabCount: pages.length,
-      activeTabIndex: this.page ? Math.max(0, pages.indexOf(this.page)) : 0,
+      activeTabIndex: s.activePage ? Math.max(0, pages.indexOf(s.activePage)) : 0,
       viewportMode: this.viewportMode,
       viewport: { ...this.viewport },
-      aiBusy: this.aiBusy,
-      aiAction: this.aiAction,
-      humanTakeover: this.humanTakeover,
-      sidebarVisible: this.hasVisibleClient(),
-      clients: this.clients.size
+      degradedToDesktop: this.viewportMode === 'follow' && openSidebarCount === 0,
+      followSizeInitialized: this._hasFollowSize,
+      openSidebarCount,
+      aiBusy: s.aiBusy,
+      aiAction: s.aiAction,
+      humanTakeover: s.humanTakeover,
+      agentRunning: s.agentRunning,
+      sidebarVisible: Array.from(s.clients).some((c) => c.visible),
+      clients: s.clients.size
     }
   }
 
-  async getStatus() {
-    const st = this.getState()
-    if (this.page && !this.page.isClosed()) {
-      st.title = await this.page.title().catch(() => '')
+  async getStatus(sessionId = '__default__') {
+    const s = this._getSession(sessionId)
+    const st = this.getState(sessionId)
+    if (s.activePage && !s.activePage.isClosed()) {
+      st.title = await s.activePage.title().catch(() => '')
     }
-    if (this.context) {
-      const pages = this.context.pages().filter((p) => !p.isClosed())
-      st.tabs = await Promise.all(pages.map(async (p, idx) => ({
-        index: idx,
-        active: p === this.page,
-        url: p.url() || 'about:blank',
-        title: await p.title().catch(() => '')
-      })))
-    } else {
-      st.tabs = []
-    }
-    if (this.page && !this.page.isClosed()) {
-      this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, 'browser_status · 检查状态', false, false, 'pointer').catch(() => {})
+    const pages = this._alivePages(s)
+    st.tabs = await Promise.all(pages.map(async (p, idx) => ({
+      index: idx,
+      active: p === s.activePage,
+      url: p.url() || 'about:blank',
+      title: await p.title().catch(() => '')
+    })))
+    if (s.activePage && !s.activePage.isClosed() && s.agentRunning) {
+      this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_status · 检查状态', false, false, 'pointer').catch(() => {})
     }
     return st
   }
 
-  hideCursor() {
-    if (this._thinkingTimer) {
-      clearTimeout(this._thinkingTimer)
-      this._thinkingTimer = null
-    }
-    if (!this.aiCursor.visible) return
-    this.aiCursor.visible = false
-    this.aiCursor.label = ''
-    this.broadcast({ type: 'cursor', visible: false, x: this.aiCursor.x, y: this.aiCursor.y, label: '', mode: 'thinking', ripple: false })
-  }
-
-  emitThinking() {
-    if (!this.aiCursor.visible || this.aiBusy || this.humanTakeover) return
-    const elapsed = Date.now() - this._lastPointerAt
-    if (elapsed < 650) {
-      if (!this._thinkingTimer) {
-        this._thinkingTimer = setTimeout(() => {
-          this._thinkingTimer = null
-          this.emitThinking()
-        }, 650 - elapsed)
-      }
-      return
-    }
-    const x = this.aiCursor.x || Math.round(this.viewport.width / 2)
-    const y = this.aiCursor.y || 90
-    this.aiCursor = { visible: true, x, y, label: 'Thinking...', mode: 'thinking', at: Date.now() }
-    this.broadcast({ type: 'cursor', visible: true, x, y, label: 'Thinking...', mode: 'thinking', ripple: false })
-  }
-
-  broadcast(payload) {
-    for (const c of this.clients) {
+  broadcastSession(sessionId, payload) {
+    const s = this._getSession(sessionId)
+    for (const c of s.clients) {
       try { c.send(payload) } catch {}
     }
   }
 
-  broadcastState() {
-    this.broadcast({ type: 'state', ...this.getState() })
+  broadcastState(sessionId) {
+    this.broadcastSession(sessionId, { type: 'state', ...this.getState(sessionId) })
   }
 
-  async emitCursor(x, y, label, ripple = false, glideWait = false, mode = 'pointer') {
-    const prevX = this.aiCursor.x
-    const prevY = this.aiCursor.y
+  broadcastAllStates() {
+    for (const sid of this.sessions.keys()) {
+      this.broadcastState(sid)
+    }
+  }
+
+  addControlClient(client) {
+    this.controlClients.add(client)
+  }
+
+  removeControlClient(client) {
+    this.controlClients.delete(client)
+  }
+
+  notifyAutoOpen(sessionId) {
+    const sid = String(sessionId || '__default__')
+    if (!sid || sid === '__default__') return
+    for (const c of this.controlClients) {
+      try { c.send({ type: 'auto-open', sessionId: sid }) } catch {}
+    }
+  }
+
+  setAgentRunning(sessionId, running) {
+    const s = this._getSession(sessionId)
+    const next = !!running
+    if (s.agentRunning === next) return
+    s.agentRunning = next
+    if (!next) {
+      this.hideCursor(sessionId)
+    }
+    this.broadcastState(sessionId)
+  }
+
+  async emitCursor(sessionId, x, y, label, ripple = false, glideWait = false, mode = 'pointer') {
+    const s = this._getSession(sessionId)
+    if (!s.agentRunning || s.humanTakeover) return
+    const prevX = s.aiCursor.x
+    const prevY = s.aiCursor.y
     const cx = clampInt(x, 0, this.viewport.width, Math.round(this.viewport.width / 2))
     const cy = clampInt(y, 0, this.viewport.height, Math.round(this.viewport.height / 2))
     const dist = Math.hypot(cx - prevX, cy - prevY)
     if (mode === 'pointer') {
-      this._lastPointerAt = Date.now()
-      if (this._thinkingTimer) {
-        clearTimeout(this._thinkingTimer)
-        this._thinkingTimer = null
+      s._lastPointerAt = Date.now()
+      if (s._thinkingTimer) {
+        clearTimeout(s._thinkingTimer)
+        s._thinkingTimer = null
       }
     }
-    this.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), mode, at: Date.now() }
-    this.broadcast({ type: 'cursor', visible: true, x: cx, y: cy, label: this.aiCursor.label, mode, ripple: !!ripple })
-    if (glideWait && dist > 14 && this.page && !this.page.isClosed()) {
-      await this.page.waitForTimeout(220)
+    s.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), mode, at: Date.now() }
+    this.broadcastSession(sessionId, { type: 'cursor', visible: true, x: cx, y: cy, label: s.aiCursor.label, mode, ripple: !!ripple })
+    if (glideWait && dist > 14 && s.activePage && !s.activePage.isClosed()) {
+      await s.activePage.waitForTimeout(220)
     }
   }
 
-  async _syncSidebarVisibilityFallback() {
-    if (!this.hasVisibleClient()) {
-      if (this.viewportMode === 'follow') {
-        this._restoreFollowOnVisible = true
-        await this.setViewportMode('desktop', null, { internalAutoFallback: true }).catch(() => {})
+  hideCursor(sessionId) {
+    const s = this._getSession(sessionId)
+    if (s._thinkingTimer) {
+      clearTimeout(s._thinkingTimer)
+      s._thinkingTimer = null
+    }
+    if (!s.aiCursor.visible) return
+    s.aiCursor.visible = false
+    s.aiCursor.label = ''
+    this.broadcastSession(sessionId, { type: 'cursor', visible: false, x: s.aiCursor.x, y: s.aiCursor.y, label: '', mode: 'thinking', ripple: false })
+  }
+
+  emitReasoning(sessionId) {
+    const s = this._getSession(sessionId)
+    if (!s.agentRunning || s.aiBusy || s.humanTakeover) return
+    if (!s.activePage || s.activePage.isClosed()) return
+    const elapsed = Date.now() - s._lastPointerAt
+    if (elapsed < 650) {
+      if (!s._thinkingTimer) {
+        s._thinkingTimer = setTimeout(() => {
+          s._thinkingTimer = null
+          this.emitReasoning(sessionId)
+        }, 650 - elapsed)
       }
-    } else if (this._restoreFollowOnVisible && this.viewportMode === 'desktop') {
-      this._restoreFollowOnVisible = false
-      await this.setViewportMode('follow', null, { internalAutoFallback: true }).catch(() => {})
+      return
     }
+    const x = s.aiCursor.x || Math.round(this.viewport.width / 2)
+    const y = s.aiCursor.y || 90
+    s.aiCursor = { visible: true, x, y, label: 'Thinking...', mode: 'thinking', at: Date.now() }
+    this.broadcastSession(sessionId, { type: 'cursor', visible: true, x, y, label: 'Thinking...', mode: 'thinking', ripple: false })
   }
 
-  addClient(client) {
-    this.clients.add(client)
-    try { client.send({ type: 'state', ...this.getState() }) } catch {}
-    if (this.lastFrame && client.visible) {
-      try { client.send({ type: 'frame', data: this.lastFrame.data, meta: this.lastFrame.meta }) } catch {}
+  async _syncAllSessionsViewport() {
+    const target = this._resolveViewport()
+    const changed = target.width !== this.viewport.width || target.height !== this.viewport.height
+    this.viewport = target
+    if (changed) {
+      for (const s of this.sessions.values()) {
+        if (s.activePage && !s.activePage.isClosed()) {
+          await s.activePage.setViewportSize(target).catch(() => {})
+        }
+      }
     }
-    this._syncSidebarVisibilityFallback().catch(() => {})
-    this._syncScreencast().catch(() => {})
+    this.broadcastAllStates()
   }
 
-  removeClient(client) {
-    this.clients.delete(client)
-    this._syncSidebarVisibilityFallback().catch(() => {})
-    this._syncScreencast().catch(() => {})
+  addClient(sessionId, client) {
+    const s = this._getSession(sessionId)
+    s.clients.add(client)
+    this._syncAllSessionsViewport().catch(() => {})
+    if (s.lastFrame && client.visible) {
+      try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
+    }
+    this._syncScreencast(s).catch(() => {})
   }
 
-  setClientVisible(client, visible) {
+  removeClient(sessionId, client) {
+    const s = this._getSession(sessionId)
+    s.clients.delete(client)
+    this._syncAllSessionsViewport().catch(() => {})
+    this._syncScreencast(s).catch(() => {})
+  }
+
+  setClientVisible(sessionId, client, visible) {
+    const s = this._getSession(sessionId)
     client.visible = !!visible
-    if (client.visible && this.lastFrame) {
-      try { client.send({ type: 'frame', data: this.lastFrame.data, meta: this.lastFrame.meta }) } catch {}
+    this._syncAllSessionsViewport().catch(() => {})
+    if (client.visible && s.lastFrame) {
+      try { client.send({ type: 'frame', data: s.lastFrame.data, meta: s.lastFrame.meta }) } catch {}
     }
-    this._syncSidebarVisibilityFallback().catch(() => {})
-    this._syncScreencast().catch(() => {})
+    this._syncScreencast(s).catch(() => {})
   }
 
-  hasVisibleClient() {
-    for (const c of this.clients) {
+  _hasVisibleClient(s) {
+    for (const c of s.clients) {
       if (c.visible) return true
     }
     return false
   }
 
-  async ensureStarted() {
-    if (this.context && this.page && !this.page.isClosed()) {
-      return this.page
-    }
+  async _ensureContext() {
+    if (this.context) return this.context
     if (this._launchPromise) return this._launchPromise
     this._launchPromise = this._launch().finally(() => {
       this._launchPromise = null
@@ -249,71 +339,100 @@ export class BrowserManager {
     }
 
     this.context = await pw.chromium.launchPersistentContext(this.profileDir, launchOpts)
-    const pages = this.context.pages()
-    const firstPage = pages.length > 0 ? pages[0] : await this.context.newPage()
-    this.context.on('page', async (newPage) => {
-      try { await this._attachPage(newPage) } catch {}
-    })
-    await this._attachPage(firstPage)
-    return this.page
+    return this.context
   }
 
-  _setupPageListeners(p) {
+  async ensureStarted(sessionId = '__default__') {
+    const s = this._getSession(sessionId)
+    if (this.context && s.activePage && !s.activePage.isClosed()) {
+      return s.activePage
+    }
+    if (s._startPromise) return s._startPromise
+    s._startPromise = (async () => {
+      const ctx = await this._ensureContext()
+      const existing = this._alivePages(s)
+      if (existing.length > 0) {
+        const p = existing[existing.length - 1]
+        await this._attachPage(s, p)
+        return p
+      }
+      const unclaimed = ctx.pages().find((p) => !p.isClosed() && !this._claimedPages.has(p))
+      const page = unclaimed || await ctx.newPage()
+      this._claimedPages.add(page)
+      s.pages.push(page)
+      await this._attachPage(s, page)
+      return page
+    })().finally(() => {
+      s._startPromise = null
+    })
+    return s._startPromise
+  }
+
+  _setupPageListeners(s, p) {
     p.on('framenavigated', (frame) => {
-      if (p === this.page && frame === p.mainFrame()) this.broadcastState()
+      if (p === s.activePage && frame === p.mainFrame()) this.broadcastState(s.id)
     })
     p.on('load', () => {
-      if (p === this.page) this.broadcastState()
+      if (p === s.activePage) this.broadcastState(s.id)
+    })
+    p.on('popup', async (popupPage) => {
+      try {
+        this._claimedPages.add(popupPage)
+        s.pages.push(popupPage)
+        await this._attachPage(s, popupPage)
+      } catch {}
     })
     p.on('close', () => {
-      if (p !== this.page) {
-        this.broadcastState()
+      const rest = this._alivePages(s)
+      if (p !== s.activePage) {
+        this.broadcastState(s.id)
         return
       }
-      const rest = this.context ? this.context.pages().filter((x) => !x.isClosed()) : []
       if (rest.length > 0) {
-        this._attachPage(rest[rest.length - 1]).catch(() => {})
+        this._attachPage(s, rest[rest.length - 1]).catch(() => {})
       } else {
-        this.page = null
-        this.cdp = null
-        this.screencastActive = false
-        this.broadcastState()
+        s.activePage = null
+        s.cdp = null
+        s.screencastActive = false
+        this.broadcastState(s.id)
       }
     })
   }
 
-  async _attachPage(p) {
+  async _attachPage(s, p) {
     if (!p || p.isClosed()) return
-    if (this.cdp && this.screencastActive) {
-      this.screencastActive = false
-      try { await this.cdp.send('Page.stopScreencast') } catch {}
+    if (s.cdp && s.screencastActive) {
+      s.screencastActive = false
+      try { await s.cdp.send('Page.stopScreencast') } catch {}
     }
-    this.page = p
+    s.activePage = p
     if (!p.__dshListenersAttached) {
       p.__dshListenersAttached = true
-      this._setupPageListeners(p)
+      this._setupPageListeners(s, p)
     }
-    this.viewport = p.viewportSize() || this._resolveViewport()
-    if (p.viewportSize()?.width !== this.viewport.width || p.viewportSize()?.height !== this.viewport.height) {
-      await p.setViewportSize(this.viewport).catch(() => {})
+    const targetVp = this._resolveViewport()
+    this.viewport = targetVp
+    const curVp = p.viewportSize()
+    if (!curVp || curVp.width !== targetVp.width || curVp.height !== targetVp.height) {
+      await p.setViewportSize(targetVp).catch(() => {})
     }
-    this.cdp = await this.context.newCDPSession(p)
-    this.cdp.on('Page.screencastFrame', async (ev) => {
+    s.cdp = await this.context.newCDPSession(p)
+    s.cdp.on('Page.screencastFrame', async (ev) => {
       try {
-        await this.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
+        await s.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
       } catch {}
       const now = Date.now()
       const minGap = Math.floor(1000 / this.maxFps)
-      if (now - this._lastFrameAt < minGap) return
-      this._lastFrameAt = now
+      if (now - s._lastFrameAt < minGap) return
+      s._lastFrameAt = now
       const meta = {
         width: ev.metadata?.deviceWidth || this.viewport.width,
         height: ev.metadata?.deviceHeight || this.viewport.height,
         timestamp: ev.metadata?.timestamp || now / 1000
       }
       const buf = Buffer.from(ev.data, 'base64')
-      this.lastFrame = { data: ev.data, buf, meta }
-      for (const c of this.clients) {
+      s.lastFrame = { data: ev.data, buf, meta }
+      for (const c of s.clients) {
         if (!c.visible) continue
         try {
           if (typeof c.sendBinary === 'function') {
@@ -325,62 +444,113 @@ export class BrowserManager {
       }
     })
 
-    this.broadcastState()
-    await this._syncScreencast()
+    this.broadcastState(s.id)
+    await this._syncScreencast(s)
   }
 
-  async manageTabs(action, index) {
-    await this.ensureStarted()
-    const pages = this.context.pages().filter((p) => !p.isClosed())
+  async _syncScreencast(s) {
+    if (!s.cdp || !s.activePage || s.activePage.isClosed()) return
+    const want = this._hasVisibleClient(s)
+    if (want && !s.screencastActive) {
+      s.screencastActive = true
+      try {
+        await s.cdp.send('Page.startScreencast', {
+          format: 'jpeg',
+          quality: this.screencastQuality,
+          maxWidth: 1600,
+          maxHeight: 1200,
+          everyNthFrame: 1
+        })
+      } catch {
+        s.screencastActive = false
+      }
+    } else if (!want && s.screencastActive) {
+      s.screencastActive = false
+      try { await s.cdp.send('Page.stopScreencast') } catch {}
+    }
+  }
+
+  async manageTabs(sessionId, action, index) {
+    const s = this._getSession(sessionId)
+    await this.ensureStarted(sessionId)
+    const pages = this._alivePages(s)
     if (action === 'list') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_list', false, false, 'pointer')
-      return this.getStatus()
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_list', false, false, 'pointer')
+      return this.getStatus(sessionId)
     }
     if (action === 'new') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_new', false, false, 'pointer')
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_new', false, false, 'pointer')
       const np = await this.context.newPage()
-      await this._attachPage(np)
-      return this.getStatus()
+      this._claimedPages.add(np)
+      s.pages.push(np)
+      await this._attachPage(s, np)
+      return this.getStatus(sessionId)
     }
     if (action === 'switch') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · tab_switch #${index}`, false, false, 'pointer')
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · tab_switch #${index}`, false, false, 'pointer')
       const idx = clampInt(index, 0, Math.max(0, pages.length - 1), 0)
       const target = pages[idx]
       if (!target) throw new Error(`Tab index ${index} not found`)
       await target.bringToFront().catch(() => {})
-      await this._attachPage(target)
-      return this.getStatus()
+      await this._attachPage(s, target)
+      return this.getStatus(sessionId)
     }
     if (action === 'close') {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
-      const idx = index == null ? pages.indexOf(this.page) : clampInt(index, 0, Math.max(0, pages.length - 1), 0)
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
+      const idx = index == null ? pages.indexOf(s.activePage) : clampInt(index, 0, Math.max(0, pages.length - 1), 0)
       const target = pages[idx]
       if (!target) throw new Error(`Tab index ${index} not found`)
       if (pages.length <= 1) {
-        await this.close()
+        await this.closeSession(sessionId)
         return { closed: true, tabs: [] }
       }
       await target.close()
-      return this.getStatus()
+      return this.getStatus(sessionId)
     }
     throw new Error(`Unsupported tab action: ${action}`)
   }
 
-  async manageControl(action, opts = {}) {
+  async setViewportMode(mode, customSize, opts = {}) {
+    if (mode === 'desktop' || mode === 'mobile' || mode === 'follow') {
+      this.viewportMode = mode
+    }
+    if (customSize && customSize.width && customSize.height) {
+      const w = clampInt(customSize.width, 320, 2560, this.viewport.width)
+      const h = clampInt(customSize.height, 240, 1600, this.viewport.height)
+      if (this.viewportMode === 'follow') {
+        if (!opts.initOnly || !this._hasFollowSize) {
+          this.followSize = { width: w, height: h }
+          this._hasFollowSize = true
+        }
+      } else if (mode === 'custom') {
+        this.viewportMode = 'custom'
+        this.viewport = { width: w, height: h }
+      }
+    }
+    await this._syncAllSessionsViewport()
+    return {
+      ...this.viewport,
+      mode: this.viewportMode,
+      degradedToDesktop: this.viewportMode === 'follow' && this.getOpenSidebarCount() === 0
+    }
+  }
+
+  async manageControl(sessionId, action, opts = {}) {
+    const s = this._getSession(sessionId)
     const act = String(action || '').trim()
     if (act === 'close') {
-      return this.close()
+      return this.closeSession(sessionId)
     }
     if (act === 'viewport') {
       const vp = opts.viewport
       const customSize = (opts.width && opts.height) ? { width: opts.width, height: opts.height } : null
       const mode = customSize ? 'custom' : vp
       if (!mode) throw new Error('viewport ("follow" | "desktop" | "mobile") or width/height is required')
-      if (this.page && !this.page.isClosed()) {
-        await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · 视图 ${mode}`, false, false, 'pointer')
+      if (s.activePage && !s.activePage.isClosed()) {
+        await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · 视图 ${mode}`, false, false, 'pointer')
       }
       const res = await this.setViewportMode(mode, customSize)
-      return { ...res, sidebarVisible: this.hasVisibleClient() }
+      return { ...res, openSidebarCount: this.getOpenSidebarCount() }
     }
     const tabMap = {
       tab_list: 'list',
@@ -393,108 +563,29 @@ export class BrowserManager {
       close_tab: 'close'
     }
     if (tabMap[act]) {
-      return this.manageTabs(tabMap[act], opts.index)
+      return this.manageTabs(sessionId, tabMap[act], opts.index)
     }
     throw new Error(`Unsupported control action: ${action}`)
   }
 
-  _resolveViewport() {
-    if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
-    if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
-    if (!this.hasVisibleClient()) {
-      this._restoreFollowOnVisible = true
-      this.viewportMode = 'desktop'
-      return { ...VIEWPORT_PRESETS.desktop }
-    }
-    return {
-      width: clampInt(this.followSize.width, 320, 2560, 960),
-      height: clampInt(this.followSize.height, 240, 1600, 760)
-    }
+  setTakeover(sessionId, flag) {
+    const s = this._getSession(sessionId)
+    s.humanTakeover = !!flag
+    if (s.humanTakeover) this.hideCursor(sessionId)
+    this.broadcastState(sessionId)
   }
 
-  async _syncScreencast() {
-    if (!this.cdp || !this.page || this.page.isClosed()) return
-    const want = this.hasVisibleClient()
-    if (want && !this.screencastActive) {
-      this.screencastActive = true
-      try {
-        await this.cdp.send('Page.startScreencast', {
-          format: 'jpeg',
-          quality: this.screencastQuality,
-          maxWidth: 1600,
-          maxHeight: 1200,
-          everyNthFrame: 1
-        })
-      } catch {
-        this.screencastActive = false
-      }
-    } else if (!want && this.screencastActive) {
-      this.screencastActive = false
-      try { await this.cdp.send('Page.stopScreencast') } catch {}
-    }
-  }
-
-  async setViewportMode(mode, customSize, opts = {}) {
-    let downgraded = false
-    if (mode === 'desktop' || mode === 'mobile') {
-      this.viewportMode = mode
-      if (!opts.internalAutoFallback) this._restoreFollowOnVisible = false
-    } else if (mode === 'follow') {
-      if (!this.hasVisibleClient()) {
-        this._restoreFollowOnVisible = true
-        this.viewportMode = 'desktop'
-        downgraded = true
-      } else {
-        this.viewportMode = 'follow'
-        if (!opts.internalAutoFallback) this._restoreFollowOnVisible = false
-      }
-    }
-    if (customSize && customSize.width && customSize.height) {
-      const w = clampInt(customSize.width, 320, 2560, this.viewport.width)
-      const h = clampInt(customSize.height, 240, 1600, this.viewport.height)
-      if (this.viewportMode === 'follow') {
-        this.followSize = { width: w, height: h }
-      }
-      if (mode === 'custom') {
-        this._restoreFollowOnVisible = false
-        this.viewportMode = 'custom'
-        this.viewport = { width: w, height: h }
-      }
-    }
-    const target = mode === 'custom' && customSize
-      ? { width: clampInt(customSize.width, 320, 2560, 1280), height: clampInt(customSize.height, 240, 1600, 800) }
-      : this._resolveViewport()
-
-    const changed = target.width !== this.viewport.width || target.height !== this.viewport.height
-    this.viewport = target
-    if (this.page && !this.page.isClosed() && changed) {
-      await this.page.setViewportSize(target)
-    }
-    this.broadcastState()
-    const out = { ...this.viewport, mode: this.viewportMode }
-    if (downgraded) {
-      out.requestedMode = 'follow'
-      out.downgraded = true
-      out.reason = 'Sidebar is closed; automatically downgraded from follow to desktop (1440x900) until sidebar reopens.'
-    }
-    return out
-  }
-
-  setTakeover(flag) {
-    this.humanTakeover = !!flag
-    this.broadcastState()
-  }
-
-  async handleInput(msg) {
-    if (!this.humanTakeover) return
-    const page = await this.ensureStarted()
-    if (!this.cdp || page.isClosed()) return
+  async handleInput(sessionId, msg) {
+    const s = this._getSession(sessionId)
+    if (!s.humanTakeover) return
+    const page = await this.ensureStarted(sessionId)
+    if (!s.cdp || page.isClosed()) return
     const kind = msg.kind
     if (kind === 'mouse') {
       const x = clampInt(msg.x, 0, this.viewport.width, 0)
       const y = clampInt(msg.y, 0, this.viewport.height, 0)
-      await this.cdp.send('Input.dispatchMouseEvent', {
-        type: msg.eventType, // mousePressed | mouseReleased | mouseMoved
+      await s.cdp.send('Input.dispatchMouseEvent', {
+        type: msg.eventType,
         x,
         y,
         button: msg.button || 'left',
@@ -504,7 +595,7 @@ export class BrowserManager {
     } else if (kind === 'wheel') {
       const x = clampInt(msg.x, 0, this.viewport.width, 0)
       const y = clampInt(msg.y, 0, this.viewport.height, 0)
-      await this.cdp.send('Input.dispatchMouseEvent', {
+      await s.cdp.send('Input.dispatchMouseEvent', {
         type: 'mouseWheel',
         x,
         y,
@@ -513,8 +604,8 @@ export class BrowserManager {
         modifiers: msg.modifiers || 0
       })
     } else if (kind === 'key') {
-      await this.cdp.send('Input.dispatchKeyEvent', {
-        type: msg.eventType, // keyDown | keyUp | rawKeyDown | char
+      await s.cdp.send('Input.dispatchKeyEvent', {
+        type: msg.eventType,
         key: msg.key || '',
         code: msg.code || '',
         text: msg.text || undefined,
@@ -522,28 +613,29 @@ export class BrowserManager {
         modifiers: msg.modifiers || 0
       })
     } else if (kind === 'insertText' && typeof msg.text === 'string' && msg.text.length > 0) {
-      await this.cdp.send('Input.insertText', { text: msg.text })
+      await s.cdp.send('Input.insertText', { text: msg.text })
     }
   }
 
-  async _withAiLock(label, fn) {
-    if (this.humanTakeover) {
+  async _withAiLock(sessionId, label, fn) {
+    const s = this._getSession(sessionId)
+    if (s.humanTakeover) {
       throw new Error('Browser is currently in manual human takeover mode. Ask the user to release takeover before continuing.')
     }
-    this.aiBusy = true
-    this.aiAction = label
-    this.broadcastState()
+    s.aiBusy = true
+    s.aiAction = label
+    this.broadcastState(sessionId)
     try {
-      return await fn()
+      return await fn(s)
     } finally {
-      this.aiBusy = false
-      this.aiAction = ''
-      this.broadcastState()
+      s.aiBusy = false
+      s.aiAction = ''
+      this.broadcastState(sessionId)
     }
   }
 
-  async open(url, opts = {}) {
-    return this._withAiLock(`open ${url}`, async () => {
+  async open(sessionId, url, opts = {}) {
+    return this._withAiLock(sessionId, `open ${url}`, async (s) => {
       if (opts.viewport) {
         if (typeof opts.viewport === 'string') {
           await this.setViewportMode(opts.viewport)
@@ -551,15 +643,18 @@ export class BrowserManager {
           await this.setViewportMode('custom', opts.viewport)
         }
       }
-      const page = await this.ensureStarted()
+      const page = await this.ensureStarted(sessionId)
+      if (!opts.fromUi) {
+        this.notifyAutoOpen(sessionId)
+      }
       let targetUrl = String(url || '').trim()
       if (!targetUrl) throw new Error('url is required')
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) targetUrl = 'https://' + targetUrl
-      await this.emitCursor(this.viewport.width * 0.5, 42, `browser_open · ${targetUrl.slice(0, 24)}`, false, true, 'pointer')
+      await this.emitCursor(sessionId, this.viewport.width * 0.5, 42, `browser_open · ${targetUrl.slice(0, 24)}`, false, true, 'pointer')
       const waitUntil = opts.waitUntil || 'domcontentloaded'
       const timeout = clampInt(opts.timeoutMs, 1000, 60000, 20000)
       const resp = await page.goto(targetUrl, { waitUntil, timeout })
-      this.broadcastState()
+      this.broadcastState(sessionId)
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
@@ -569,19 +664,19 @@ export class BrowserManager {
     })
   }
 
-  async navigateNav(action) {
-    const page = await this.ensureStarted()
+  async navigateNav(sessionId, action) {
+    const page = await this.ensureStarted(sessionId)
     if (action === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'forward') await page.goForward({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
-    this.broadcastState()
+    this.broadcastState(sessionId)
     return { url: page.url(), title: await page.title().catch(() => '') }
   }
 
-  async snapshot(opts = {}) {
-    return this._withAiLock('snapshot', async () => {
-      const page = await this.ensureStarted()
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, 'browser_snapshot · 读取页面', false, false, 'pointer')
+  async snapshot(sessionId, opts = {}) {
+    return this._withAiLock(sessionId, 'snapshot', async (s) => {
+      const page = await this.ensureStarted(sessionId)
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_snapshot · 读取页面', false, false, 'pointer')
       const maxItems = clampInt(opts.maxItems, 10, 300, 120)
       const data = await page.evaluate((limit) => {
         const isVisible = (el) => {
@@ -634,7 +729,7 @@ export class BrowserManager {
         viewport: { ...this.viewport, mode: this.viewportMode }
       }
       if (opts.includeScreenshot) {
-        const shot = await this._capturePng(false)
+        const shot = await this._capturePng(sessionId, false)
         result.screenshotPath = shot.path
       }
       return result
@@ -653,12 +748,12 @@ export class BrowserManager {
     return loc.first()
   }
 
-  async act(steps = []) {
+  async act(sessionId, steps = []) {
     if (!Array.isArray(steps) || steps.length === 0) {
       throw new Error('steps must be a non-empty array')
     }
-    return this._withAiLock(`act (${steps.length} steps)`, async () => {
-      const page = await this.ensureStarted()
+    return this._withAiLock(sessionId, `act (${steps.length} steps)`, async (s) => {
+      const page = await this.ensureStarted(sessionId)
       const results = []
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i] || {}
@@ -669,24 +764,24 @@ export class BrowserManager {
           const targetDesc = String(step.text || step.name || step.selector || '').slice(0, 24)
           if (action === 'click') {
             if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
-              await this.emitCursor(step.x, step.y, 'browser_act · 点击坐标', true, true, 'pointer')
+              await this.emitCursor(sessionId, step.x, step.y, 'browser_act · 点击坐标', true, true, 'pointer')
               await page.mouse.click(step.x, step.y)
             } else {
               const loc = this._resolveLocator(page, step)
               const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-              if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 点击 ${targetDesc}` : 'browser_act · 点击元素', true, true, 'pointer')
+              if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 点击 ${targetDesc}` : 'browser_act · 点击元素', true, true, 'pointer')
               await loc.click({ timeout })
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'fill') {
             const loc = this._resolveLocator(page, step)
             const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 输入 ${targetDesc}` : 'browser_act · 输入文本', false, true, 'pointer')
+            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 输入 ${targetDesc}` : 'browser_act · 输入文本', false, true, 'pointer')
             await loc.fill(String(step.value ?? ''), { timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'press') {
             const key = String(step.key || 'Enter')
-            await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || this.viewport.height * 0.5, `browser_act · 按键 ${key}`, false, false, 'pointer')
+            await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || this.viewport.height * 0.5, `browser_act · 按键 ${key}`, false, false, 'pointer')
             if (step.selector || step.role || step.text) {
               await this._resolveLocator(page, step).press(key, { timeout })
             } else {
@@ -696,13 +791,13 @@ export class BrowserManager {
           } else if (action === 'hover') {
             const loc = this._resolveLocator(page, step)
             const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 悬停 ${targetDesc}` : 'browser_act · 悬停元素', false, true, 'pointer')
+            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 悬停 ${targetDesc}` : 'browser_act · 悬停元素', false, true, 'pointer')
             await loc.hover({ timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
             const dy = Number(step.dy) || 400
-            await this.emitCursor(this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? 'browser_act · 向下滚动' : 'browser_act · 向上滚动', false, true, 'pointer')
+            await this.emitCursor(sessionId, this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? 'browser_act · 向下滚动' : 'browser_act · 向上滚动', false, true, 'pointer')
             if (step.selector) {
               await page.locator(step.selector).first().evaluate((el, d) => el.scrollBy(d.dx, d.dy), { dx, dy })
             } else {
@@ -710,7 +805,7 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'wait') {
-            await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 120, 'browser_act · 等待响应', false, false, 'pointer')
+            await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 120, 'browser_act · 等待响应', false, false, 'pointer')
             if (step.selector || step.role || step.text) {
               const wantVisible = !step.state || step.state === 'visible'
               await this._resolveLocator(page, step, wantVisible).waitFor({ state: step.state || 'visible', timeout })
@@ -721,12 +816,12 @@ export class BrowserManager {
           } else if (action === 'box') {
             const loc = this._resolveLocator(page, step)
             const box = await loc.boundingBox({ timeout })
-            if (box) await this.emitCursor(box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `browser_act · 测量 ${targetDesc}` : 'browser_act · 测量坐标', false, true, 'pointer')
+            if (box) await this.emitCursor(sessionId, box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `browser_act · 测量 ${targetDesc}` : 'browser_act · 测量坐标', false, true, 'pointer')
             results.push({ index: i, action, ok: true, box, ms: Date.now() - t0 })
           } else if (action === 'text') {
             const loc = this._resolveLocator(page, step)
             const b = await loc.boundingBox({ timeout: Math.min(timeout, 2500) }).catch(() => null)
-            if (b) await this.emitCursor(b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 读取 ${targetDesc}` : 'browser_act · 读取文本', false, true, 'pointer')
+            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 读取 ${targetDesc}` : 'browser_act · 读取文本', false, true, 'pointer')
             const text = await loc.innerText({ timeout })
             results.push({ index: i, action, ok: true, text: text.slice(0, 500), ms: Date.now() - t0 })
           } else {
@@ -737,7 +832,7 @@ export class BrowserManager {
           if (step.stopOnError !== false) break
         }
       }
-      this.broadcastState()
+      this.broadcastState(sessionId)
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
@@ -746,8 +841,8 @@ export class BrowserManager {
     })
   }
 
-  async _capturePng(fullPage, customPath) {
-    const page = await this.ensureStarted()
+  async _capturePng(sessionId, fullPage, customPath) {
+    const page = await this.ensureStarted(sessionId)
     mkdirSync(this.shotsDir, { recursive: true })
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const outPath = customPath ? resolve(customPath) : join(this.shotsDir, `shot-${stamp}.png`)
@@ -755,30 +850,53 @@ export class BrowserManager {
     return { path: outPath, url: page.url(), viewport: { ...this.viewport } }
   }
 
-  async screenshot(opts = {}) {
-    return this._withAiLock('screenshot', async () => {
-      await this.emitCursor(this.aiCursor.x || this.viewport.width * 0.5, this.aiCursor.y || 90, 'browser_screenshot · 截图', false, false, 'pointer')
-      return this._capturePng(!!opts.fullPage, opts.path)
+  async screenshot(sessionId, opts = {}) {
+    return this._withAiLock(sessionId, 'screenshot', async (s) => {
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_screenshot · 截图', false, false, 'pointer')
+      return this._capturePng(sessionId, !!opts.fullPage, opts.path)
     })
   }
 
-  async close() {
-    this.hideCursor()
-    this.screencastActive = false
-    this.lastFrame = null
-    const ctx = this.context
-    this.context = null
-    this.page = null
-    this.cdp = null
-    if (ctx) {
+  async closeSession(sessionId = '__default__') {
+    const s = this._getSession(sessionId)
+    this.hideCursor(sessionId)
+    s.screencastActive = false
+    s.lastFrame = null
+    const toClose = [...s.pages]
+    s.pages = []
+    s.activePage = null
+    s.cdp = null
+    for (const p of toClose) {
+      if (p && !p.isClosed()) {
+        try { await p.close() } catch {}
+      }
+    }
+    this.broadcastState(sessionId)
+    let anyAlive = false
+    for (const entry of this.sessions.values()) {
+      if (this._alivePages(entry).length > 0) {
+        anyAlive = true
+        break
+      }
+    }
+    if (!anyAlive && this.context) {
+      const ctx = this.context
+      this.context = null
       try { await ctx.close() } catch {}
     }
-    this.broadcastState()
-    return { closed: true }
+    return { closed: true, sessionId: s.id }
   }
 
   async dispose() {
-    await this.close()
-    this.clients.clear()
+    for (const sid of Array.from(this.sessions.keys())) {
+      await this.closeSession(sid).catch(() => {})
+    }
+    if (this.context) {
+      const ctx = this.context
+      this.context = null
+      try { await ctx.close() } catch {}
+    }
+    this.sessions.clear()
+    this.controlClients.clear()
   }
 }

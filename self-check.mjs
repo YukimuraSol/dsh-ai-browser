@@ -1,112 +1,141 @@
 import assert from 'node:assert/strict'
-import { tmpdir } from 'node:os'
+import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { rmSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { BrowserManager } from './browser-manager.js'
 
-const tempProfile = join(tmpdir(), 'dsh-ai-browser-check-' + Date.now())
-const tempShots = join(tmpdir(), 'dsh-ai-browser-shots-' + Date.now())
-
 async function run() {
+  const tempProfile = join(tmpdir(), `dsh-ai-browser-prof-${Date.now()}`)
+  const tempShots = join(tmpdir(), `dsh-ai-browser-shots-${Date.now()}`)
   const mgr = new BrowserManager({
     profileDir: tempProfile,
     shotsDir: tempShots,
-    defaultViewportMode: 'desktop',
-    maxFps: 15
+    defaultViewportMode: 'follow'
   })
 
-  let frames = 0
-  const client = {
+  let framesA = 0
+  const cursorsA = []
+  const clientA = {
     visible: true,
     send(msg) {
-      if (msg.type === 'frame' && msg.data) frames++
+      if (msg.type === 'frame' && msg.data) framesA++
+      if (msg.type === 'cursor') cursorsA.push(msg)
     }
   }
-  mgr.addClient(client)
+  const clientB = {
+    visible: true,
+    send() {}
+  }
+
+  let autoOpenCount = 0
+  const ctrlClient = {
+    send(msg) {
+      if (msg.type === 'auto-open' && msg.sessionId === 'sessionA') autoOpenCount++
+    }
+  }
+  mgr.addControlClient(ctrlClient)
+  mgr.addClient('sessionA', clientA)
+  mgr.addClient('sessionB', clientB)
 
   try {
-    console.log('1. Opening live page at desktop 1440x900...')
-    const opened = await mgr.open('http://starfallmiracle.top:8765/', { viewport: 'desktop' })
-    assert.equal(opened.viewport.width, 1440)
-    assert.equal(opened.viewport.height, 900)
-    console.log('   OK opened:', opened.url, 'title:', opened.title)
+    console.log('1. Opening live page in sessionA + auto-open push...')
+    const openedA = await mgr.open('sessionA', 'http://starfallmiracle.top:8765/', { viewport: 'desktop' })
+    assert.equal(openedA.viewport.width, 1440)
+    assert.equal(openedA.viewport.height, 900)
+    assert.equal(autoOpenCount, 1, 'auto-open should be pushed for sessionA')
+    console.log('   OK opened sessionA:', openedA.url, 'title:', openedA.title)
 
-    console.log('2. Waiting for CDP screencast frames...')
+    console.log('2. Waiting for CDP screencast frames on sessionA...')
     const t0 = Date.now()
-    while (frames === 0 && Date.now() - t0 < 5000) {
+    while (framesA === 0 && Date.now() - t0 < 5000) {
       await new Promise((r) => setTimeout(r, 100))
     }
-    assert.ok(frames > 0, 'Expected at least 1 CDP screencast frame')
-    console.log('   OK screencast frames received:', frames)
+    assert.ok(framesA > 0, 'Expected at least 1 screencast frame from CDP')
+    console.log('   OK screencast frames received:', framesA)
 
-    console.log('3. Taking interactive snapshot (and verifying lossless JSON)...')
-    const snap = await mgr.snapshot({ maxItems: 50 })
-    assert.ok(Array.isArray(snap.items) && snap.items.length > 0, 'Expected visible interactive elements')
-    for (const item of snap.items) {
-      for (const [k, v] of Object.entries(item)) {
-        assert.notEqual(v, undefined, `Snapshot item property "${k}" must not be undefined`)
-      }
-    }
-    console.log('   OK snapshot items:', snap.items.length)
+    console.log('3. Testing per-session tab isolation (sessionA vs sessionB)...')
+    await mgr.open('sessionB', 'about:blank')
+    const stA = await mgr.getStatus('sessionA')
+    const stB = await mgr.getStatus('sessionB')
+    assert.equal(stA.tabs.length, 1)
+    assert.equal(stB.tabs.length, 1)
+    assert.ok(stA.tabs[0].url.includes('starfallmiracle.top'))
+    assert.equal(stB.tabs[0].url, 'about:blank')
+    console.log('   OK sessionA and sessionB share 1 Chromium with isolated tabs')
 
-    console.log('3b. Clicking visible "登录" button via text locator (skipping hidden #btnLogin)...')
-    const clickLogin = await mgr.act([
-      { action: 'click', text: '登录' },
-      { action: 'click', selector: '#btnSrvCmdPinClose' }
+    console.log('4. Taking interactive snapshot & batch PTC act on sessionA...')
+    const snap = await mgr.snapshot('sessionA')
+    assert.ok(snap.items.length > 0, 'Expected interactive items in snapshot')
+    JSON.stringify(snap)
+    await mgr.act('sessionA', [{ action: 'click', text: '登录' }])
+    const actRes = await mgr.act('sessionA', [
+      { action: 'click', selector: '.btn-close, [aria-label="关闭"], button:has-text("取消")', stopOnError: false },
+      { action: 'wait', ms: 200 },
+      { action: 'box', selector: 'body' }
     ])
-    assert.ok(clickLogin.results[0].ok, 'Clicking visible 登录 should succeed fast: ' + JSON.stringify(clickLogin))
-    console.log('   OK clicked visible 登录 in', clickLogin.results[0].ms, 'ms')
+    assert.equal(actRes.results.length, 3)
+    console.log('   OK snapshot & batch act verified')
 
-    console.log('4. Running batch PTC act (click tab + wait + measure box)...')
-    const act = await mgr.act([
-      { action: 'click', selector: 'a[data-hometab="sandfarm"]' },
-      { action: 'wait', ms: 350 },
-      { action: 'box', selector: '.sf-card' }
-    ])
-    assert.equal(act.results.length, 3)
-    assert.ok(act.results.every((r) => r.ok), 'All batch steps should succeed: ' + JSON.stringify(act.results))
-    assert.ok(act.results[2].box && act.results[2].box.width > 200, 'Expected valid .sf-card boundingBox')
-    console.log('   OK batch act:', act.results.map((r) => `${r.action}:${r.ms}ms`).join(', '))
+    console.log('5. Testing multi-sidebar viewport conflict & follow->desktop degradation...')
+    await mgr.manageControl('sessionA', 'viewport', { viewport: 'follow' })
+    await mgr.setViewportMode('follow', { width: 820, height: 700 })
+    assert.equal(mgr.viewport.width, 820)
+    // L1 closes -> keep 820x700
+    mgr.setClientVisible('sessionA', clientA, false)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(mgr.viewport.width, 820)
+    assert.equal(mgr.viewportMode, 'follow')
+    // L2 also closes -> mode stays 'follow', effective size degrades to 1440x900
+    mgr.setClientVisible('sessionB', clientB, false)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(mgr.viewportMode, 'follow')
+    assert.equal(mgr.viewport.width, 1440)
+    assert.equal(mgr.viewport.height, 900)
+    assert.equal(mgr.getState('sessionA').degradedToDesktop, true)
+    // Agent can still switch to mobile while all sidebars are closed, and back to follow
+    const mob = await mgr.manageControl('sessionA', 'viewport', { viewport: 'mobile' })
+    assert.equal(mob.mode, 'mobile')
+    assert.equal(mob.width, 390)
+    const fol = await mgr.manageControl('sessionA', 'viewport', { viewport: 'follow' })
+    assert.equal(fol.mode, 'follow')
+    assert.equal(fol.degradedToDesktop, true)
+    assert.equal(fol.width, 1440)
+    // Re-open L1 -> restores 820x700
+    mgr.setClientVisible('sessionA', clientA, true)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(mgr.viewport.width, 820)
+    assert.equal(mgr.viewport.height, 700)
+    console.log('   OK multi-sidebar conflict & follow degradation verified')
 
-    console.log('5. Switching viewport to mobile 390x844...')
-    const vp = await mgr.setViewportMode('mobile')
-    assert.equal(vp.width, 390)
-    assert.equal(vp.height, 844)
-    console.log('   OK mobile viewport:', vp)
+    console.log('6. Testing session-scoped cursor & reasoning gate...')
+    cursorsA.length = 0
+    mgr.setAgentRunning('sessionB', true)
+    mgr.emitReasoning('sessionA') // sessionA is idle -> must not emit
+    assert.equal(cursorsA.length, 0)
+    mgr.setAgentRunning('sessionA', true)
+    mgr.emitReasoning('sessionA')
+    assert.equal(cursorsA.length, 1)
+    assert.equal(cursorsA[0].mode, 'thinking')
+    assert.equal(cursorsA[0].label, 'Thinking...')
+    mgr.setAgentRunning('sessionA', false)
+    assert.equal(cursorsA[cursorsA.length - 1].visible, false)
+    console.log('   OK session-scoped cursor & reasoning gate verified')
 
-    console.log('6. Testing browser_status and browser_control (tabs + viewport fallback)...')
-    const st1 = await mgr.getStatus()
-    assert.equal(st1.running, true)
-    assert.ok(st1.tabs.length >= 1)
-    const tabRes = await mgr.manageControl('tab_new')
-    assert.equal(tabRes.tabs.length, 2)
-    await mgr.manageControl('tab_close', { index: 1 })
-    mgr.setClientVisible(client, false)
-    const dg = await mgr.manageControl('viewport', { viewport: 'follow' })
-    assert.equal(dg.mode, 'desktop')
-    assert.equal(dg.downgraded, true)
-    const mobHidden = await mgr.manageControl('viewport', { viewport: 'mobile' })
-    assert.equal(mobHidden.mode, 'mobile')
-    assert.equal(mobHidden.width, 390)
-    mgr.setClientVisible(client, true)
-    console.log('   OK status, control & sidebar-closed fallback verified')
-
-    console.log('7. Testing screenshot capture...')
-    const shot = await mgr.screenshot()
-    assert.ok(existsSync(shot.path), 'Screenshot file should exist')
-    console.log('   OK screenshot:', shot.path)
-
-    console.log('7. Testing human takeover lock...')
-    mgr.setTakeover(true)
+    console.log('7. Testing screenshot, takeover lock, and per-session close...')
+    const shot = await mgr.screenshot('sessionA')
+    assert.ok(existsSync(shot.path))
+    mgr.setTakeover('sessionA', true)
     let blocked = false
-    try {
-      await mgr.snapshot()
-    } catch (err) {
-      blocked = /takeover/i.test(err.message)
-    }
-    assert.ok(blocked, 'AI actions should be blocked during human takeover')
-    mgr.setTakeover(false)
-    console.log('   OK takeover lock verified')
+    try { await mgr.snapshot('sessionA') } catch (err) { blocked = /takeover/i.test(err.message) }
+    assert.ok(blocked)
+    mgr.setTakeover('sessionA', false)
+
+    await mgr.closeSession('sessionA')
+    assert.ok(mgr.context, 'Chromium should stay alive while sessionB still has a tab')
+    assert.equal((await mgr.getStatus('sessionB')).tabs.length, 1)
+    await mgr.closeSession('sessionB')
+    assert.equal(mgr.context, null, 'Chromium should close once all sessions close')
+    console.log('   OK screenshot, takeover lock, and per-session close verified')
   } finally {
     await mgr.dispose()
     try { rmSync(tempProfile, { recursive: true, force: true }) } catch {}

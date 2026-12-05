@@ -17,10 +17,19 @@ window.__ModuleLoader__.load({
     var useEffect = React.useEffect;
     var useRef = React.useRef;
 
-    function buildWsUrl() {
+    function buildWsUrl(extraParams) {
       var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       var q = location.search || '';
-      return proto + '//' + location.host + '/ai-browser/ws' + q;
+      var qs = [];
+      if (q && q.length > 1) qs.push(q.slice(1));
+      if (extraParams) {
+        Object.keys(extraParams).forEach(function (k) {
+          if (extraParams[k] != null && extraParams[k] !== '') {
+            qs.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(extraParams[k])));
+          }
+        });
+      }
+      return proto + '//' + location.host + '/ai-browser/ws' + (qs.length ? ('?' + qs.join('&')) : '');
     }
 
     function modifiersFromEvent(e) {
@@ -100,6 +109,7 @@ window.__ModuleLoader__.load({
 
     function AiBrowserTab(props) {
       var visible = props.visible !== false;
+      var sessionId = (props.scope && props.scope.sessionId) ? String(props.scope.sessionId) : '__default__';
       var wsRef = useRef(null);
       var canvasRef = useRef(null);
       var stageRef = useRef(null);
@@ -145,28 +155,28 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // Connect WebSocket with auto-reconnect
+      // Connect per-session WebSocket with auto-reconnect
       useEffect(function () {
         var disposed = false;
         var retryTimer = 0;
         var retryMs = 800;
+        setCursor({ visible: false, x: 0, y: 0, label: '', mode: 'thinking', rippleKey: 0 });
+        lastFollowRef.current = { w: 0, h: 0 };
 
         function connect() {
           if (disposed) return;
-          var ws = new WebSocket(buildWsUrl());
+          var ws = new WebSocket(buildWsUrl({ sessionId: sessionId }));
           ws.binaryType = 'arraybuffer';
           wsRef.current = ws;
 
           ws.onopen = function () {
             retryMs = 800;
-            setSt(function (prev) { return Object.assign({}, prev, { connected: true, error: '' }); });
+            setSt(function (prev) {
+              var next = Object.assign({}, prev, { connected: true, error: '' });
+              stateRef.current = next;
+              return next;
+            });
             send({ type: 'visibility', visible: visibleRef.current });
-            if (visibleRef.current && stageRef.current && stateRef.current.viewportMode === 'follow') {
-              var r = stageRef.current.getBoundingClientRect();
-              if (r.width >= 320 && r.height >= 240) {
-                send({ type: 'viewport', mode: 'follow', width: Math.round(r.width), height: Math.round(r.height) });
-              }
-            }
           };
 
           ws.onmessage = function (ev) {
@@ -198,29 +208,29 @@ window.__ModuleLoader__.load({
             var msg;
             try { msg = JSON.parse(ev.data); } catch (e) { return; }
             if (msg.type === 'state') {
-              setSt(function (prev) {
-                return Object.assign({}, prev, {
-                  connected: true,
-                  running: !!msg.running,
-                  url: msg.url || '',
-                  viewportMode: msg.viewportMode || prev.viewportMode,
-                  viewport: msg.viewport || prev.viewport,
-                  aiBusy: !!msg.aiBusy,
-                  aiAction: msg.aiAction || '',
-                  humanTakeover: !!msg.humanTakeover,
-                  error: ''
-                });
+              var nextSt = Object.assign({}, stateRef.current, {
+                connected: true,
+                running: !!msg.running,
+                url: msg.url || '',
+                viewportMode: msg.viewportMode || stateRef.current.viewportMode,
+                viewport: msg.viewport || stateRef.current.viewport,
+                aiBusy: !!msg.aiBusy,
+                aiAction: msg.aiAction || '',
+                humanTakeover: !!msg.humanTakeover,
+                error: ''
               });
+              stateRef.current = nextSt;
+              setSt(nextSt);
               if (!urlEditingRef.current && msg.url && msg.url !== 'about:blank') {
                 setUrlInput(msg.url);
               }
-              if (msg.viewportMode === 'follow' && visibleRef.current && stageRef.current && msg.viewport) {
+              if (!msg.followSizeInitialized && msg.viewportMode === 'follow' && visibleRef.current && stageRef.current) {
                 var sr = stageRef.current.getBoundingClientRect();
                 var sw = Math.round(sr.width);
                 var sh = Math.round(sr.height);
-                if (sw >= 320 && sh >= 240 && (Math.abs(sw - msg.viewport.width) >= 8 || Math.abs(sh - msg.viewport.height) >= 8)) {
+                if (sw >= 320 && sh >= 240) {
                   lastFollowRef.current = { w: sw, h: sh };
-                  send({ type: 'viewport', mode: 'follow', width: sw, height: sh });
+                  send({ type: 'viewport', mode: 'follow', width: sw, height: sh, initOnly: true });
                 }
               }
               if (msg.aiBusy) {
@@ -284,19 +294,19 @@ window.__ModuleLoader__.load({
             wsRef.current = null;
           }
         };
-      }, []);
+      }, [sessionId]);
 
       // Sync tab visibility so screencast pauses when hidden
       useEffect(function () {
         send({ type: 'visibility', visible: visible });
       }, [visible]);
 
-      // ResizeObserver for "follow" viewport mode (with 8px deadband to prevent jitter/redraw loops)
+      // ResizeObserver for "follow" viewport mode: only user-dragged size changes update global viewport
       useEffect(function () {
         var stage = stageRef.current;
         if (!stage || typeof ResizeObserver === 'undefined') return;
         var ro = new ResizeObserver(function () {
-          if (!visibleRef.current || stateRef.current.viewportMode !== 'follow') return;
+          if (!visibleRef.current) return;
           clearTimeout(resizeTimerRef.current);
           resizeTimerRef.current = setTimeout(function () {
             var r = stage.getBoundingClientRect();
@@ -304,6 +314,15 @@ window.__ModuleLoader__.load({
             var h2 = Math.round(r.height);
             if (w < 320 || h2 < 240) return;
             var last = lastFollowRef.current;
+            if (last.w === 0 && last.h === 0) {
+              // First observation on open/show: record baseline without overwriting global followSize
+              lastFollowRef.current = { w: w, h: h2 };
+              return;
+            }
+            if (stateRef.current.viewportMode !== 'follow') {
+              lastFollowRef.current = { w: w, h: h2 };
+              return;
+            }
             if (Math.abs(w - last.w) < 8 && Math.abs(h2 - last.h) < 8) return;
             lastFollowRef.current = { w: w, h: h2 };
             send({ type: 'viewport', mode: 'follow', width: w, height: h2 });
@@ -571,6 +590,42 @@ window.__ModuleLoader__.load({
               component: AiBrowserTab
             });
           }, 'dsh-ai-browser: register sidebar tab');
+
+          // Global control socket: auto-open the calling session's AI browser tab
+          if (typeof svc.openTab === 'function') {
+            ctx.effect(function () {
+              var disposed = false;
+              var ws = null;
+              var timer = 0;
+              var retryMs = 1000;
+              function connectCtrl() {
+                if (disposed) return;
+                ws = new WebSocket(buildWsUrl({ role: 'control' }));
+                ws.onopen = function () { retryMs = 1000; };
+                ws.onmessage = function (ev) {
+                  var msg;
+                  try { msg = JSON.parse(ev.data); } catch (e) { return; }
+                  if (msg && msg.type === 'auto-open' && msg.sessionId) {
+                    try {
+                      svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: true }, { sessionId: String(msg.sessionId) });
+                    } catch (e) {}
+                  }
+                };
+                ws.onclose = function () {
+                  if (!disposed) {
+                    timer = setTimeout(connectCtrl, retryMs);
+                    retryMs = Math.min(retryMs * 1.6, 8000);
+                  }
+                };
+              }
+              connectCtrl();
+              return function () {
+                disposed = true;
+                clearTimeout(timer);
+                if (ws) { try { ws.close(); } catch (e) {} }
+              };
+            }, 'dsh-ai-browser: control auto-open socket');
+          }
         }
 
         var immediate = ctx.betterSidebar || (typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null);
