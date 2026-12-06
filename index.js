@@ -5,7 +5,8 @@
  * and live streams per sessionId, pushes auto-open events to control clients,
  * forwards manual input via CDP, and binds 6 agent tools to exec.agent.session.id.
  */
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { readFile } from 'node:fs/promises'
 import { WebSocketServer } from 'ws'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BrowserManager } from './browser-manager.js'
@@ -227,6 +228,59 @@ export function apply(ctx, config = {}) {
     },
     render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
   }
+  const jsonWithOptionalImageOutput = {
+    schema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {},
+      description: 'Structured JSON result from DSH AI browser, with optional inline image attachment.'
+    },
+    render: (_args, value) => {
+      if (value && typeof value === 'object' && value.image && value.image.attachmentId) {
+        return [
+          { type: 'text', text: JSON.stringify(value, null, 2) },
+          { type: 'image', attachment: value.image }
+        ]
+      }
+      return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
+    }
+  }
+
+  async function attachScreenshotImage(exec, filePath) {
+    if (!filePath || typeof ctx.get !== 'function') return undefined
+    try {
+      const attachments = ctx.get('attachments')
+      if (!attachments || typeof attachments.saveImage !== 'function') return undefined
+      const llm = ctx.get('llm')
+      const routed = exec?.agent?.session?.requestHeader?.()?.config
+      const provider = routed?.provider ?? exec?.agent?.options?.provider
+      const model = routed?.model ?? exec?.agent?.options?.model
+      if (llm && provider && model && typeof llm.resolveModelInfo === 'function') {
+        const info = await llm.resolveModelInfo(provider, model, exec?.signal).catch(() => null)
+        if (info && (!Array.isArray(info.inputModalities) || !info.inputModalities.includes('image'))) {
+          return undefined
+        }
+      }
+      const data = await readFile(filePath)
+      const ref = await attachments.saveImage({
+        data,
+        mediaType: 'image/png',
+        name: basename(filePath)
+      })
+      if (!ref || !ref.attachmentId) return undefined
+      return {
+        attachmentId: ref.attachmentId,
+        mediaType: ref.mediaType,
+        bytes: ref.bytes,
+        width: ref.width,
+        height: ref.height,
+        ...(ref.name === undefined ? {} : { name: ref.name }),
+        ...(ref.originalDimensions === undefined ? {} : { originalDimensions: { ...ref.originalDimensions } })
+      }
+    } catch {
+      return undefined
+    }
+  }
 
   ctx.tools.register(defineTool({
     name: 'browser_status',
@@ -286,20 +340,25 @@ export function apply(ctx, config = {}) {
     timeoutMs: 20000,
     parameters: {
       maxItems: { type: 'number', description: 'Max interactive elements to return (default 120, max 300).' },
-      includeScreenshot: { type: 'boolean', description: 'Also save a PNG screenshot and return its file path.' }
+      includeScreenshot: { type: 'boolean', description: 'Also save a PNG screenshot, return its path, and attach the image directly when supported.' }
     },
-    output: jsonOutput,
+    output: jsonWithOptionalImageOutput,
     execute: async (args, exec) => {
-      return cleanJson(await manager.snapshot(sessionIdOf(exec && exec.agent), {
+      const res = await manager.snapshot(sessionIdOf(exec && exec.agent), {
         maxItems: args.maxItems,
         includeScreenshot: !!args.includeScreenshot
-      }))
+      })
+      if (args.includeScreenshot && res && res.screenshotPath) {
+        const image = await attachScreenshotImage(exec, res.screenshotPath)
+        if (image) res.image = image
+      }
+      return cleanJson(res)
     }
   }))
 
   ctx.tools.register(defineTool({
     name: 'browser_act',
-    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, press, hover, scroll, wait, box, text.',
+    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, press, hover, scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt).',
     timeoutMs: 60000,
     parameters: {
       steps: {
@@ -310,8 +369,8 @@ export function apply(ctx, config = {}) {
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { type: 'string', required: true, description: 'click | fill | press | hover | scroll | wait | box | text' },
-            selector: { type: 'string', description: 'CSS selector for Locator (also works with action="scroll" to scroll a nested container).' },
+            action: { type: 'string', required: true, description: 'click | fill | press | hover | scroll | wait | box | text | dialog' },
+            selector: { type: 'string', description: 'CSS or Playwright selector (supports :has(), :text-is(); also works with action="scroll" for a nested container).' },
             role: { type: 'string', description: 'ARIA role for getByRole.' },
             name: { type: 'string', description: 'Accessible name paired with role.' },
             text: { type: 'string', description: 'Text for getByText.' },
@@ -320,11 +379,13 @@ export function apply(ctx, config = {}) {
             key: { type: 'string', description: 'Key name for press (e.g. Enter, Escape).' },
             dx: { type: 'number', description: 'Horizontal scroll delta for scroll.' },
             dy: { type: 'number', description: 'Vertical scroll delta for scroll.' },
-            ms: { type: 'number', description: 'Delay milliseconds for wait.' },
+            ms: { type: 'number', description: 'Delay milliseconds for wait (omit when waiting on selector/role/text).' },
+            accept: { type: 'boolean', description: 'For action="dialog": true to accept/OK (default), false to dismiss/Cancel.' },
+            promptText: { type: 'string', description: 'For action="dialog": text to enter into a prompt() dialog.' },
             x: { type: 'number', description: 'Optional viewport X coordinate for click.' },
             y: { type: 'number', description: 'Optional viewport Y coordinate for click.' },
-            timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 4500).' },
-            stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Set false to continue and return partial results.' }
+            timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 1000, or 4500 for action="wait").' },
+            stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Only set false for probing optional elements, paired with short timeoutMs.' }
           }
         }
       }
@@ -337,15 +398,20 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_screenshot',
-    description: 'Capture a PNG screenshot of this session\'s current page in the DSH AI browser and return its saved file path.',
+    description: 'Capture a PNG screenshot of this session\'s current page in the DSH AI browser, return its saved file path, and attach the image directly when the current model supports vision (no extra read_image call needed).',
     timeoutMs: 20000,
     parameters: {
       fullPage: { type: 'boolean', description: 'Capture full scrollable page instead of viewport only.' },
       path: { type: 'string', description: 'Optional custom output PNG file path.' }
     },
-    output: jsonOutput,
+    output: jsonWithOptionalImageOutput,
     execute: async (args, exec) => {
-      return cleanJson(await manager.screenshot(sessionIdOf(exec && exec.agent), { fullPage: !!args.fullPage, path: args.path }))
+      const res = await manager.screenshot(sessionIdOf(exec && exec.agent), { fullPage: !!args.fullPage, path: args.path })
+      if (res && res.path) {
+        const image = await attachScreenshotImage(exec, res.path)
+        if (image) res.image = image
+      }
+      return cleanJson(res)
     }
   }))
 }

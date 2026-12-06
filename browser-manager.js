@@ -131,6 +131,18 @@ export class BrowserManager {
     return !!(this.context && ts && ts.page && !ts.page.isClosed())
   }
 
+  getVisibleClientCount() {
+    let count = 0
+    for (const s of this.sessions.values()) {
+      for (const ts of s.tabStates) {
+        for (const c of ts.clients) {
+          if (c && c.visible) count++
+        }
+      }
+    }
+    return count
+  }
+
   getOpenSidebarCount() {
     let count = 0
     for (const s of this.sessions.values()) {
@@ -149,8 +161,8 @@ export class BrowserManager {
       return { ...VIEWPORT_PRESETS.desktop }
     }
     return {
-      width: clampInt(this.followSize.width, 320, 2560, 960),
-      height: clampInt(this.followSize.height, 240, 1600, 760)
+      width: clampInt(this.followSize.width, 180, 2560, 960),
+      height: clampInt(this.followSize.height, 180, 1600, 760)
     }
   }
 
@@ -595,6 +607,22 @@ export class BrowserManager {
         this.notifyAutoOpen(s.id, childTs.pageId)
       } catch {}
     })
+    p.on('dialog', async (dialog) => {
+      try {
+        const rule = Array.isArray(s.pendingDialog) && s.pendingDialog.length > 0 ? s.pendingDialog.shift() : null
+        if (rule) {
+          if (rule.accept !== false) {
+            await dialog.accept(rule.promptText !== undefined ? String(rule.promptText) : undefined)
+          } else {
+            await dialog.dismiss()
+          }
+        } else if (dialog.type() === 'alert') {
+          await dialog.accept()
+        } else {
+          await dialog.dismiss()
+        }
+      } catch {}
+    })
     p.on('close', () => {
       if (p !== ts.page) return
       ts.page = null
@@ -756,10 +784,10 @@ export class BrowserManager {
       this.viewportMode = mode
     }
     if (customSize && customSize.width && customSize.height) {
-      const w = clampInt(customSize.width, 320, 2560, this.viewport.width)
-      const h = clampInt(customSize.height, 240, 1600, this.viewport.height)
+      const w = clampInt(customSize.width, 180, 2560, this.viewport.width)
+      const h = clampInt(customSize.height, 180, 1600, this.viewport.height)
       if (this.viewportMode === 'follow') {
-        if (!opts.initOnly || !this._hasFollowSize) {
+        if (!opts.initOnly || !this._hasFollowSize || this.getVisibleClientCount() <= 1) {
           this.followSize = { width: w, height: h }
           this._hasFollowSize = true
         }
@@ -977,6 +1005,43 @@ export class BrowserManager {
           }
           return false
         }
+        const labelHint = (el) => {
+          const tag = el.tagName.toLowerCase()
+          if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') return ''
+          const inputType = (el.getAttribute('type') || '').toLowerCase()
+          if (inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'hidden') return ''
+          const norm = (s) => String(s || '').trim().replace(/\s+/g, ' ').slice(0, 60)
+          if (el.labels && el.labels.length) {
+            const t = norm(el.labels[0].innerText)
+            if (t) return t
+          }
+          const lblBy = el.getAttribute('aria-labelledby')
+          if (lblBy) {
+            const ref = document.getElementById(lblBy.split(/\s+/)[0])
+            const t = norm(ref && ref.innerText)
+            if (t) return t
+          }
+          const wrapLbl = el.closest('label')
+          if (wrapLbl) {
+            const t = norm(wrapLbl.innerText)
+            if (t) return t
+          }
+          const prev = el.previousElementSibling
+          if (prev && !prev.matches('input,select,textarea')) {
+            const t = norm(prev.innerText)
+            if (t) return t
+          }
+          let box = el.parentElement
+          for (let d = 0; d < 2 && box && box !== document.body; d++, box = box.parentElement) {
+            if (box.querySelectorAll('input,select,textarea').length !== 1) break
+            const lbl = box.querySelector('label')
+            const lt = norm(lbl && lbl.innerText)
+            if (lt) return lt
+            const bt = norm(box.innerText)
+            if (bt && bt !== norm(el.value)) return bt
+          }
+          return ''
+        }
         const nodes = document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="tab"],[role="link"],[tabindex]')
         const modalItems = []
         const pageItems = []
@@ -985,11 +1050,21 @@ export class BrowserManager {
           const inModal = isInModal(el)
           if (!inModal && pageItems.length >= limit) continue
           const r = el.getBoundingClientRect()
-          const text = (el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 80)
+          const tag = el.tagName.toLowerCase()
+          const inputType = (el.getAttribute('type') || '').toLowerCase()
+          const isFormField = tag === 'input' || tag === 'select' || tag === 'textarea'
+          const rawVal = (isFormField && inputType !== 'password' && el.value !== undefined) ? String(el.value).trim().replace(/\s+/g, ' ').slice(0, 80) : ''
+          const text = (el.innerText || rawVal || el.getAttribute('placeholder') || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 80)
+          const label = labelHint(el)
+          const rawHref = tag === 'a' ? (el.getAttribute('href') || el.href || '').trim() : ''
+          const href = rawHref && !rawHref.toLowerCase().startsWith('javascript:') ? rawHref.slice(0, 140) : ''
           const item = {
-            tag: el.tagName.toLowerCase(),
+            tag,
             selector: cssHint(el),
             text,
+            ...(label && label !== text ? { label } : {}),
+            ...(rawVal ? { value: rawVal } : {}),
+            ...(href ? { href } : {}),
             box: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
           }
           const roleAttr = el.getAttribute('role')
@@ -1045,7 +1120,8 @@ export class BrowserManager {
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i] || {}
         const action = String(step.action || '').trim()
-        const timeout = clampInt(step.timeoutMs, 500, 30000, 4500)
+        const defaultTimeout = action === 'wait' ? 4500 : 1000
+        const timeout = clampInt(step.timeoutMs, 300, 30000, defaultTimeout)
         const t0 = Date.now()
         try {
           const targetDesc = String(step.text || step.name || step.selector || '').slice(0, 24)
@@ -1112,8 +1188,24 @@ export class BrowserManager {
             const loc = this._resolveLocator(page, step)
             const b = await loc.boundingBox({ timeout })
             if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 读取 ${targetDesc}` : 'browser_act · 读取文本', false, glideMs, 'pointer')
-            const text = await loc.innerText({ timeout })
+            const meta = await loc.evaluate((el) => ({
+              tag: el.tagName.toLowerCase(),
+              type: (el.getAttribute('type') || '').toLowerCase()
+            }))
+            let text = ''
+            if (meta.tag === 'input' || meta.tag === 'select' || meta.tag === 'textarea') {
+              text = meta.type === 'password' ? '' : await loc.inputValue({ timeout })
+            } else {
+              text = await loc.innerText({ timeout })
+            }
             results.push({ index: i, action, ok: true, text: text.slice(0, 500), ms: Date.now() - t0 })
+          } else if (action === 'dialog') {
+            if (!Array.isArray(s.pendingDialog)) s.pendingDialog = []
+            s.pendingDialog.push({
+              accept: step.accept !== false,
+              ...(step.promptText !== undefined ? { promptText: String(step.promptText) } : {})
+            })
+            results.push({ index: i, action, ok: true, queued: s.pendingDialog.length, ms: Date.now() - t0 })
           } else {
             throw new Error(`Unsupported action: ${action}`)
           }

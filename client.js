@@ -278,7 +278,7 @@ window.__ModuleLoader__.load({
                 var sr = stageRef.current.getBoundingClientRect();
                 var sw = Math.round(sr.width);
                 var sh = Math.round(sr.height);
-                if (sw >= 320 && sh >= 240) {
+                if (sw >= 180 && sh >= 180) {
                   lastFollowRef.current = { w: sw, h: sh };
                   send({ type: 'viewport', mode: 'follow', width: sw, height: sh, initOnly: true });
                 }
@@ -377,7 +377,7 @@ window.__ModuleLoader__.load({
             var r = stage.getBoundingClientRect();
             var w = Math.round(r.width);
             var h2 = Math.round(r.height);
-            if (w < 320 || h2 < 240) return;
+            if (w < 180 || h2 < 180) return;
             var last = lastFollowRef.current;
             if (last.w === 0 && last.h === 0) {
               // First observation on open/show: record baseline without overwriting global followSize
