@@ -127,6 +127,25 @@ export class BrowserManager {
     return false
   }
 
+  listAliveTabs() {
+    const out = []
+    for (const s of this.sessions.values()) {
+      for (const ts of s.tabStates) {
+        if (!this._isPageAlive(ts)) continue
+        const visible = this._hasVisibleClient(ts)
+        if (!visible && !s.agentRunning && !s.aiBusy) continue
+        out.push({
+          sessionId: s.id,
+          pageId: ts.pageId,
+          url: ts.page.url() || ts.savedUrl || '',
+          focused: visible,
+          page: ts.page
+        })
+      }
+    }
+    return out
+  }
+
   _isPageAlive(ts) {
     return !!(this.context && ts && ts.page && !ts.page.isClosed())
   }
@@ -301,14 +320,14 @@ export class BrowserManager {
     this._sendControl({ type: 'close-tab', sessionId: sid, pageId })
   }
 
-  async setSidebarClosed(sessionId, pageId) {
+  async setSidebarClosed(sessionId, pageId, opts = {}) {
     const sid = String(sessionId || '__default__')
     const s = this._getSession(sid)
     const ts = pageId ? this._getTabState(s, pageId) : this._getActiveTabState(s)
     if (!ts) return
     ts.sidebarOpen = false
-    if (ts.clients.size === 0) {
-      // Tab was closed from sidebar: close its underlying page if multiple or idle
+    if (opts.forceClose || ts.clients.size === 0) {
+      // Explicit tab close (x button): destroy tabState & page immediately so it won't resurrect later
       await this._closeTabState(s, ts, false)
     } else {
       this._scheduleSuspendCheck(s, ts)
@@ -428,13 +447,17 @@ export class BrowserManager {
    * Bind a WebSocket sidebar tab client to a specific pageId (or allocate a free/new tabState).
    * Returns the bound pageId.
    */
-  addClient(sessionId, pageId, client) {
+  addClient(sessionId, pageId, client, opts = {}) {
     const s = this._getSession(sessionId)
     let ts = pageId ? this._getTabState(s, pageId) : null
     if (!ts) {
-      // Reuse an unbound tabState if one exists (e.g. first manual open), otherwise mint a new tabState
-      ts = s.tabStates.find((t) => t.clients.size === 0 && !t.sidebarOpen)
-        || (pageId ? this._newTabState(s, pageId) : this._newTabState(s))
+      if (opts.newTab) {
+        ts = this._newTabState(s)
+      } else {
+        // Reuse an unbound tabState if one exists (e.g. first manual open), otherwise mint a new tabState
+        ts = s.tabStates.find((t) => t.clients.size === 0 && !t.sidebarOpen)
+          || (pageId ? this._newTabState(s, pageId) : this._newTabState(s))
+      }
     }
     if (!s.activePageId) s.activePageId = ts.pageId
     client.pageId = ts.pageId
@@ -885,6 +908,196 @@ export class BrowserManager {
       })
     } else if (kind === 'insertText' && typeof msg.text === 'string' && msg.text.length > 0) {
       await ts.cdp.send('Input.insertText', { text: msg.text })
+    }
+  }
+
+  async handlePick(sessionId, pageId, msg) {
+    const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, pageId) || this._getActiveTabState(s)
+    if (!this._isPageAlive(ts)) return null
+    const page = ts.page
+    const action = String((msg && msg.action) || '').trim()
+    if (action === 'clear') {
+      await page.evaluate(() => { window.__dshAbPick = null }).catch(() => {})
+      return null
+    }
+    const x = clampInt(msg && msg.x, 0, this.viewport.width, 0)
+    const y = clampInt(msg && msg.y, 0, this.viewport.height, 0)
+    const deltaY = Number(msg && msg.deltaY) || 0
+    const key = String((msg && msg.key) || '')
+    try {
+      return await page.evaluate(({ action, x, y, deltaY, key }) => {
+        const PICK_MAX_ATTRS = 8
+        const PICK_MAX_TEXT = 80
+        const PICK_TOKEN_OPEN = 'element\u00ab'
+        const PICK_TOKEN_CLOSE = '\u00bb'
+
+        function pickSelector(el) {
+          if (el.id) return '#' + CSS.escape(el.id)
+          const parts = []
+          let cur = el
+          while (cur && parts.length < 4) {
+            let part = cur.tagName.toLowerCase()
+            const classes = []
+            for (let i = 0; i < cur.classList.length && classes.length < 2; i += 1) {
+              classes.push(CSS.escape(cur.classList[i]))
+            }
+            if (classes.length) part += '.' + classes.join('.')
+            const sameTag = []
+            if (cur.parentElement) {
+              const kids = cur.parentElement.children
+              for (let j = 0; j < kids.length; j += 1) {
+                if (kids[j].tagName === cur.tagName) sameTag.push(kids[j])
+              }
+            }
+            if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')'
+            parts.unshift(part)
+            cur = cur.parentElement
+          }
+          return parts.join(' > ')
+        }
+
+        function pickEscape(text) {
+          return String(text).replace(/\\/g, '\\\\').replace(/\u00ab/g, '\\u00ab').replace(/\u00bb/g, '\\u00bb')
+        }
+
+        function pickHtmlElement(el) {
+          const attrs = el.attributes
+          const parts = []
+          for (let i = 0; i < attrs.length && i < PICK_MAX_ATTRS; i += 1) {
+            parts.push(attrs[i].name + '="' + String(attrs[i].value).replace(/"/g, '\\"') + '"')
+          }
+          if (attrs.length > PICK_MAX_ATTRS) parts.push('...+' + (attrs.length - PICK_MAX_ATTRS) + ' more')
+          const tag = el.tagName.toLowerCase()
+          const text = String(el.textContent || '').trim().replace(/\s+/g, ' ')
+          return '<' + tag + (parts.length ? ' ' + parts.join(' ') : '') + '>' +
+            (text.length > PICK_MAX_TEXT ? text.slice(0, PICK_MAX_TEXT) + '\u2026' : text) + '</' + tag + '>'
+        }
+
+        function pickToken(el) {
+          const r = el.getBoundingClientRect()
+          const lines = [
+            'DOM Path: ' + pickSelector(el),
+            'Position: top=' + Math.round(r.top) + 'px, left=' + Math.round(r.left) +
+              'px, width=' + Math.round(r.width) + 'px, height=' + Math.round(r.height) + 'px',
+            'HTML Element: ' + pickHtmlElement(el)
+          ]
+          return PICK_TOKEN_OPEN + pickEscape(lines.join('\n')) + PICK_TOKEN_CLOSE
+        }
+
+        function pickStackAt(px, py) {
+          let list = []
+          try { list = document.elementsFromPoint(px, py) } catch { list = [] }
+          const kept = []
+          for (let i = 0; i < list.length; i += 1) {
+            if (list[i] && list[i].nodeType === 1) kept.push(list[i])
+          }
+          let cur = kept.length ? kept[kept.length - 1] : null
+          while (cur && cur.parentElement) {
+            cur = cur.parentElement
+            if (kept.indexOf(cur) < 0) kept.push(cur)
+          }
+          return kept
+        }
+
+        function rectOf(el) {
+          const r = el.getBoundingClientRect()
+          return { left: r.left, top: r.top, width: r.width, height: r.height }
+        }
+
+        let st = window.__dshAbPick
+        if (!st || typeof st !== 'object') {
+          st = { stack: [], current: null }
+          window.__dshAbPick = st
+        }
+
+        if (action === 'hover') {
+          const list = pickStackAt(x, y)
+          if (!list.length) {
+            st.stack = []
+            st.current = null
+            return { type: 'pick_hover', rect: null }
+          }
+          st.stack = list
+          st.current = list[0]
+          return {
+            type: 'pick_hover',
+            rect: rectOf(st.current),
+            tag: '<' + st.current.tagName.toLowerCase() + '>',
+            selector: pickSelector(st.current)
+          }
+        }
+
+        if (action === 'step') {
+          const hovered = st.current
+          if (!hovered || !hovered.isConnected) return null
+          const stack = Array.isArray(st.stack) ? st.stack : []
+          const at = stack.indexOf(hovered)
+          let target = null
+          if (at >= 0) {
+            const next = deltaY < 0 ? Math.min(at + 1, stack.length - 1) : Math.max(at - 1, 0)
+            target = stack[next] || null
+          } else {
+            target = deltaY < 0 ? hovered.parentElement : hovered.firstElementChild
+          }
+          if (!target || target.nodeType !== 1) return null
+          st.current = target
+          return {
+            type: 'pick_hover',
+            rect: rectOf(target),
+            tag: '<' + target.tagName.toLowerCase() + '>',
+            selector: pickSelector(target)
+          }
+        }
+
+        if (action === 'key') {
+          const hovered = st.current
+          if (!hovered || !hovered.isConnected) return null
+          let target = null
+          if (key === 'ArrowUp') target = hovered.parentElement
+          else if (key === 'ArrowDown') target = hovered.firstElementChild
+          else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+            const parent = hovered.parentElement
+            if (parent) {
+              const sibs = []
+              for (let i = 0; i < parent.children.length; i += 1) sibs.push(parent.children[i])
+              target = sibs[sibs.indexOf(hovered) + (key === 'ArrowRight' ? 1 : -1)] || null
+            }
+          }
+          if (!target || target.nodeType !== 1) return null
+          st.current = target
+          return {
+            type: 'pick_hover',
+            rect: rectOf(target),
+            tag: '<' + target.tagName.toLowerCase() + '>',
+            selector: pickSelector(target)
+          }
+        }
+
+        if (action === 'click') {
+          let el = (st.current && st.current.isConnected) ? st.current : null
+          if (!el) {
+            const list = pickStackAt(x, y)
+            if (list.length) {
+              st.stack = list
+              el = list[0]
+              st.current = el
+            }
+          }
+          if (!el || el.nodeType !== 1) return null
+          return {
+            type: 'pick_result',
+            token: pickToken(el),
+            tag: '<' + el.tagName.toLowerCase() + '>',
+            rect: rectOf(el),
+            selector: pickSelector(el)
+          }
+        }
+
+        return null
+      }, { action, x, y, deltaY, key })
+    } catch {
+      return null
     }
   }
 

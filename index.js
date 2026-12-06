@@ -11,6 +11,7 @@ import { WebSocketServer } from 'ws'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BrowserManager } from './browser-manager.js'
 import { isLocalOrigin } from './origin-policy.js'
+import { UiBlockCaptureBridge } from './ui-block-capture-bridge.js'
 
 export const name = 'dsh-ai-browser'
 export const inject = ['tools', 'webServer']
@@ -49,7 +50,15 @@ export function apply(ctx, config = {}) {
     maxFps: config.maxFps ?? 15
   })
 
+  const captureBridge = new UiBlockCaptureBridge({
+    manager,
+    getPort: () => ctx.webServer && ctx.webServer.port,
+    dshHome
+  })
+  captureBridge.start()
+
   ctx.effect(() => () => {
+    captureBridge.dispose()
     manager.dispose().catch(() => {})
   }, 'dsh-ai-browser: dispose browser manager')
 
@@ -127,7 +136,7 @@ export function apply(ctx, config = {}) {
         const u = new URL(req.url || '/', 'http://127.0.0.1')
         sid = u.searchParams.get('sessionId') || '__default__'
       } catch {}
-      writeJson(res, 200, { ok: true, service: name, ...manager.getState(sid) })
+      writeJson(res, 200, { ok: true, service: name, ...manager.getState(sid), captureBridge: captureBridge.getStatus() })
     }
   }), 'dsh-ai-browser: health route')
 
@@ -148,11 +157,13 @@ export function apply(ctx, config = {}) {
         let role = 'tab'
         let sid = '__default__'
         let reqPageId = null
+        let forceNewTab = false
         try {
           const u = new URL(req.url || '/', 'http://127.0.0.1')
           role = u.searchParams.get('role') || 'tab'
           sid = u.searchParams.get('sessionId') || '__default__'
           reqPageId = u.searchParams.get('pageId') || null
+          forceNewTab = u.searchParams.get('newTab') === '1'
         } catch {}
 
         const client = {
@@ -172,7 +183,7 @@ export function apply(ctx, config = {}) {
             let msg
             try { msg = JSON.parse(String(raw)) } catch { return }
             if (msg && msg.type === 'sidebar-closed' && msg.sessionId) {
-              manager.setSidebarClosed(msg.sessionId, msg.pageId || null).catch(() => {})
+              manager.setSidebarClosed(msg.sessionId, msg.pageId || null, { forceClose: true }).catch(() => {})
             }
           })
           ws.on('close', () => {
@@ -181,7 +192,7 @@ export function apply(ctx, config = {}) {
           return
         }
 
-        const boundPageId = manager.addClient(sid, reqPageId, client)
+        const boundPageId = manager.addClient(sid, reqPageId, client, { newTab: forceNewTab })
 
         ws.on('message', async (raw) => {
           let msg
@@ -201,8 +212,11 @@ export function apply(ctx, config = {}) {
               manager.setTakeover(sid, !!msg.enabled)
             } else if (msg.type === 'input') {
               await manager.handleInput(sid, boundPageId, msg)
+            } else if (msg.type === 'pick') {
+              const pickRes = await manager.handlePick(sid, boundPageId, msg)
+              if (pickRes) client.send(pickRes)
             } else if (msg.type === 'close') {
-              await manager.setSidebarClosed(sid, boundPageId)
+              await manager.setSidebarClosed(sid, boundPageId, { forceClose: true })
             }
           } catch (err) {
             client.send({ type: 'error', message: err && err.message ? err.message : String(err) })

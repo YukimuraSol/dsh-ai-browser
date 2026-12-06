@@ -16,6 +16,7 @@
     "client.js",
     "browser-manager.js",
     "origin-policy.js",
+    "ui-block-capture-bridge.js",
     "ws-url-check.mjs",
     "ws-url-guard.mjs",
     "cordis.patch.yml",

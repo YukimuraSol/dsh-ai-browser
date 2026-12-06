@@ -84,6 +84,12 @@ window.__ModuleLoader__.load({
         '.dsh-ab-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.16));color:var(--dsw-alias-label-primary,#fff)}',
         '.dsh-ab-btn.active{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.24));color:var(--dsw-alias-label-primary,#fff);font-weight:600}',
         '.dsh-ab-btn.takeover{background:rgba(245,158,11,.34);color:#fff;font-weight:600}',
+        '.dsh-ab-pick{display:inline-flex;align-items:center;justify-content:center;padding:4px 7px;flex-shrink:0}',
+        '.dsh-ab-pick svg{display:block;width:14px;height:14px;overflow:visible}',
+        '.dsh-ab-pick path{fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}',
+        '.dsh-ab-pick.active{background:rgba(34,211,238,.14)}',
+        '.dsh-ab-pick.active path{stroke:#22d3ee;stroke-width:1.5}',
+        '.dsh-ab-pickbox{position:absolute;pointer-events:none;z-index:25;border:2px solid #4d6bfe;background:rgba(77,107,254,.12);box-sizing:border-box}',
         '.dsh-ab-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:8px;background:rgba(0,0,0,.16);border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.1))}',
         '.dsh-ab-seg .dsh-ab-btn{background:transparent;padding:3px 9px;border-radius:6px}',
         '.dsh-ab-seg .dsh-ab-btn:hover{background:rgba(255,255,255,.1)}',
@@ -122,6 +128,19 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function PickIcon() {
+      return h('svg', {
+        viewBox: '0 0 13 13',
+        'aria-hidden': 'true'
+      },
+        h('path', { d: 'M2.5 2.5l5 11 1.8-4.2 4.2-1.8z' })
+      );
+    }
+
+    function hasUiBlockHook() {
+      return typeof window !== 'undefined' && !!(window.__dshPageBlock && typeof window.__dshPageBlock.insertElementToken === 'function');
+    }
+
     function BrowserIcon(size) {
       var s = typeof size === 'number' ? size : 15;
       return h('svg', {
@@ -158,11 +177,25 @@ window.__ModuleLoader__.load({
       var rafScheduledRef = useRef(false);
       var cursorTimerRef = useRef(0);
       var autoStartedRef = useRef(false);
+      var upgradedRef = useRef(false);
 
       var _c = useState({ visible: false, x: 0, y: 0, label: '', mode: 'thinking', rippleKey: 0 });
       var cursor = _c[0];
       var setCursor = _c[1];
       var lastFollowRef = useRef({ w: 0, h: 0 });
+
+      var _ub = useState(hasUiBlockHook);
+      var hasUiBlock = _ub[0];
+      var setHasUiBlock = _ub[1];
+      var _pm = useState(false);
+      var pickMode = _pm[0];
+      var setPickMode = _pm[1];
+      var pickModeRef = useRef(false);
+      pickModeRef.current = pickMode;
+      var _pr = useState(null);
+      var pickRect = _pr[0];
+      var setPickRect = _pr[1];
+      var lastPickMoveRef = useRef(0);
 
       var _s = useState({
         connected: false,
@@ -178,7 +211,7 @@ window.__ModuleLoader__.load({
       var st = _s[0];
       var setSt = _s[1];
 
-      var _u = useState('http://starfallmiracle.top:8765/');
+      var _u = useState('');
       var urlInput = _u[0];
       var setUrlInput = _u[1];
       var urlInputRef = useRef(urlInput);
@@ -205,7 +238,11 @@ window.__ModuleLoader__.load({
 
         function connect() {
           if (disposed) return;
-          var ws = new WebSocket(buildWsUrl({ sessionId: sessionId, pageId: pageIdRef.current || undefined }));
+          var ws = new WebSocket(buildWsUrl({
+            sessionId: sessionId,
+            pageId: pageIdRef.current || undefined,
+            newTab: pageIdRef.current ? undefined : '1'
+          }));
           ws.binaryType = 'arraybuffer';
           wsRef.current = ws;
 
@@ -250,6 +287,11 @@ window.__ModuleLoader__.load({
             if (msg.type === 'state') {
               if (msg.pageId && !pageIdRef.current) {
                 pageIdRef.current = String(msg.pageId);
+                if (!props.isResource && typeof props.onUpgradeToResource === 'function') {
+                  upgradedRef.current = true;
+                  props.onUpgradeToResource(sessionId, pageIdRef.current);
+                  return;
+                }
                 try {
                   var bsSvc = props.ctx && typeof props.ctx.get === 'function' ? props.ctx.get('betterSidebar') : null;
                   if (bsSvc && typeof bsSvc.updateTab === 'function' && props.tab && props.tab.id) {
@@ -287,7 +329,6 @@ window.__ModuleLoader__.load({
                 autoStartedRef.current = true;
                 var initUrl = String((msg.url && msg.url !== 'about:blank') ? msg.url : (urlInputRef.current || '')).trim();
                 if (initUrl) send({ type: 'goto', url: initUrl });
-                else send({ type: 'start' });
               }
               if (msg.aiBusy) {
                 clearTimeout(cursorTimerRef.current);
@@ -327,6 +368,16 @@ window.__ModuleLoader__.load({
                   bmp.close();
                 }).catch(function () {});
               }
+            } else if (msg.type === 'pick_hover') {
+              if (pickModeRef.current) {
+                setPickRect(msg.rect || null);
+              }
+            } else if (msg.type === 'pick_result') {
+              if (msg.token && hasUiBlockHook()) {
+                try {
+                  window.__dshPageBlock.insertElementToken(msg.token, msg.tag || '<element>');
+                } catch (e) {}
+              }
             } else if (msg.type === 'error') {
               setSt(function (prev) { return Object.assign({}, prev, { error: msg.message || 'error' }); });
             }
@@ -346,7 +397,12 @@ window.__ModuleLoader__.load({
           disposed = true;
           clearTimeout(retryTimer);
           if (wsRef.current) {
-            try { wsRef.current.close(); } catch (e) {}
+            try {
+              if (!upgradedRef.current && wsRef.current.readyState === 1) {
+                wsRef.current.send(JSON.stringify({ type: 'close' }));
+              }
+              wsRef.current.close();
+            } catch (e) {}
             wsRef.current = null;
           }
         };
@@ -357,13 +413,60 @@ window.__ModuleLoader__.load({
         send({ type: 'visibility', visible: visible });
         if (!visible) {
           autoStartedRef.current = false;
+          if (pickModeRef.current) {
+            setPickMode(false);
+            setPickRect(null);
+            send({ type: 'pick', action: 'clear' });
+          }
         } else if (stateRef.current.connected && !stateRef.current.running && !stateRef.current.aiBusy && !autoStartedRef.current) {
           autoStartedRef.current = true;
           var initUrl2 = String((stateRef.current.url && stateRef.current.url !== 'about:blank') ? stateRef.current.url : (urlInputRef.current || '')).trim();
           if (initUrl2) send({ type: 'goto', url: initUrl2 });
-          else send({ type: 'start' });
         }
       }, [visible]);
+
+      // Soft-detect dsh-ui-block composer insertion hook (handles async plugin mount order)
+      useEffect(function () {
+        if (hasUiBlock) return;
+        var tries = 0;
+        var timer = setInterval(function () {
+          tries += 1;
+          if (hasUiBlockHook()) {
+            setHasUiBlock(true);
+            clearInterval(timer);
+          } else if (tries >= 20) {
+            clearInterval(timer);
+          }
+        }, 300);
+        return function () { clearInterval(timer); };
+      }, [hasUiBlock]);
+
+      // Arrow-key DOM tree navigation while element picker is armed
+      useEffect(function () {
+        if (!pickMode || !visible) return;
+        function onWinKeyDown(e) {
+          if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+          var ae = document.activeElement;
+          if (ae && ae !== canvasRef.current) {
+            var tag = (ae.tagName || '').toLowerCase();
+            if (tag === 'input' || tag === 'textarea' || ae.isContentEditable) return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          send({ type: 'pick', action: 'key', key: e.key });
+        }
+        window.addEventListener('keydown', onWinKeyDown, true);
+        return function () { window.removeEventListener('keydown', onWinKeyDown, true); };
+      }, [pickMode, visible]);
+
+      function togglePickMode() {
+        var next = !pickModeRef.current;
+        setPickMode(next);
+        if (!next) {
+          setPickRect(null);
+          send({ type: 'pick', action: 'clear' });
+        }
+      }
 
       // ResizeObserver for "follow" viewport mode: only user-dragged size changes update global viewport
       useEffect(function () {
@@ -414,6 +517,23 @@ window.__ModuleLoader__.load({
       }
 
       function onMouse(eventType, e) {
+        if (pickModeRef.current) {
+          if (eventType === 'mouseMoved') {
+            var nowP = Date.now();
+            if (nowP - lastPickMoveRef.current < 40) return;
+            lastPickMoveRef.current = nowP;
+            var ptH = mapCanvasCoords(e);
+            send({ type: 'pick', action: 'hover', x: ptH.x, y: ptH.y });
+          } else if (eventType === 'mousePressed') {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.button === 0) {
+              var ptC = mapCanvasCoords(e);
+              send({ type: 'pick', action: 'click', x: ptC.x, y: ptC.y });
+            }
+          }
+          return;
+        }
         if (!stateRef.current.humanTakeover) return;
         if (canvasRef.current && eventType === 'mousePressed') {
           try { canvasRef.current.focus(); } catch (err) {}
@@ -437,6 +557,12 @@ window.__ModuleLoader__.load({
       }
 
       function onWheel(e) {
+        if (pickModeRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          send({ type: 'pick', action: 'step', deltaY: e.deltaY });
+          return;
+        }
         if (!stateRef.current.humanTakeover) return;
         e.preventDefault();
         var pt = mapCanvasCoords(e);
@@ -452,6 +578,7 @@ window.__ModuleLoader__.load({
       }
 
       function onKey(eventType, e) {
+        if (pickModeRef.current) return;
         if (!stateRef.current.humanTakeover) return;
         if (e.isComposing) return;
         if (e.key === 'F5' || (e.ctrlKey && (e.key === 'r' || e.key === 'R'))) return;
@@ -535,6 +662,14 @@ window.__ModuleLoader__.load({
             className: 'dsh-ab-btn' + (st.humanTakeover ? ' takeover' : ''),
             onClick: function () { send({ type: 'takeover', enabled: !st.humanTakeover }); }
           }, st.humanTakeover ? '交还 AI' : '接管'),
+          hasUiBlock ? h('button', {
+            type: 'button',
+            className: 'dsh-ab-btn dsh-ab-pick' + (pickMode ? ' active' : ''),
+            'aria-pressed': pickMode ? 'true' : 'false',
+            'aria-label': '选取元素',
+            title: '在页面内选取元素 · 点元素直接插入输入框 · 滚轮/方向键切层 · 再点退出',
+            onClick: togglePickMode
+          }, PickIcon()) : null,
           h('span', { className: 'dsh-ab-pill' }, statusText)
         ),
 
@@ -572,14 +707,14 @@ window.__ModuleLoader__.load({
               gap: '10px'
             }
           },
-            h('div', { style: { fontSize: '14px', fontWeight: 600 } }, st.connected ? '正在启动并加载页面…' : '正在连接 AI 浏览器…'),
-            h('div', { style: { fontSize: '12px', opacity: 0.72 } }, '在上方输入网址回车，或点击下方按钮重试'),
-            h('button', {
+            h('div', { style: { fontSize: '14px', fontWeight: 600 } }, st.connected ? '新标签页 · 输入网址访问' : '正在连接 AI 浏览器…'),
+            h('div', { style: { fontSize: '12px', opacity: 0.72 } }, '在上方输入网址回车打开，或等待 AI 自动操作页面'),
+            urlInput ? h('button', {
               type: 'button',
               className: 'dsh-ab-btn active',
               style: { padding: '7px 14px', fontSize: '13px', borderRadius: '8px' },
-              onClick: function () { send({ type: 'goto', url: urlInput || 'http://starfallmiracle.top:8765/' }); }
-            }, '重新加载')
+              onClick: function () { send({ type: 'goto', url: urlInput }); }
+            }, '重新加载') : null
           ) : h('div', {
             className: 'dsh-ab-stage-wrap',
             style: {
@@ -590,10 +725,13 @@ window.__ModuleLoader__.load({
             h('canvas', {
               ref: canvasRef,
               tabIndex: 0,
-              title: st.humanTakeover ? '已接管：可直接点击、滚轮与键盘输入' : '只读预览中：点击工具栏「接管」后可手动操作',
+              title: pickMode
+                ? '选取元素模式：点击元素直接插入输入框，滚轮/方向键切层，再点箭头退出'
+                : (st.humanTakeover ? '已接管：可直接点击、滚轮与键盘输入' : '只读预览中：点击工具栏「接管」后可手动操作'),
               onMouseDown: function (e) { onMouse('mousePressed', e); },
               onMouseUp: function (e) { onMouse('mouseReleased', e); },
               onMouseMove: function (e) { onMouse('mouseMoved', e); },
+              onMouseLeave: function () { if (pickModeRef.current) setPickRect(null); },
               onWheel: onWheel,
               onKeyDown: function (e) { onKey('keyDown', e); },
               onKeyUp: function (e) { onKey('keyUp', e); },
@@ -606,11 +744,30 @@ window.__ModuleLoader__.load({
                 height: st.viewportMode === 'follow' ? '100%' : 'auto',
                 objectFit: 'contain',
                 outline: 'none',
-                cursor: st.humanTakeover ? 'pointer' : 'default',
+                cursor: pickMode ? 'crosshair' : (st.humanTakeover ? 'pointer' : 'default'),
                 boxShadow: st.viewportMode === 'follow' ? 'none' : '0 8px 28px rgba(0,0,0,.18)',
                 borderRadius: st.viewportMode === 'follow' ? '0' : '6px'
               }
             }),
+            (function () {
+              if (!pickMode || !pickRect || pickRect.width <= 0 || pickRect.height <= 0) return null;
+              var vw = (st.viewport && st.viewport.width) || 1280;
+              var vh = (st.viewport && st.viewport.height) || 800;
+              var x1 = Math.max(0, Math.min(vw, pickRect.left));
+              var y1 = Math.max(0, Math.min(vh, pickRect.top));
+              var x2 = Math.max(0, Math.min(vw, pickRect.left + pickRect.width));
+              var y2 = Math.max(0, Math.min(vh, pickRect.top + pickRect.height));
+              if (x2 <= x1 || y2 <= y1) return null;
+              return h('div', {
+                className: 'dsh-ab-pickbox',
+                style: {
+                  left: ((x1 / vw) * 100) + '%',
+                  top: ((y1 / vh) * 100) + '%',
+                  width: (((x2 - x1) / vw) * 100) + '%',
+                  height: (((y2 - y1) / vh) * 100) + '%'
+                }
+              });
+            })(),
             cursor.visible && !st.humanTakeover ? h('div', {
               className: 'dsh-ab-cursor' + ((cursor.x / (st.viewport.width || 1280)) > 0.65 ? ' flip' : ''),
               style: {
@@ -689,6 +846,7 @@ window.__ModuleLoader__.load({
         scope: { sessionId: sid },
         tab: { id: (tab && tab.id) || ('res-' + pid), meta: { pageId: pid } },
         pageId: pid,
+        isResource: true,
         visible: vis
       });
     }
@@ -760,6 +918,21 @@ window.__ModuleLoader__.load({
           });
         }
 
+        function upgradeToResource(sid, pid) {
+          try {
+            var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+            if (!resourceTypeReady || !sr || typeof sr.openResource !== 'function') return;
+            var rows = sr.openTabs && typeof sr.openTabs.getSnapshot === 'function' ? sr.openTabs.getSnapshot() : [];
+            for (var i = 0; i < rows.length; i++) {
+              var r = rows[i];
+              if (r.sessionId === sid && (r.kind === 'ai-browser' || r.contentId === 'dsh-page://ai-browser')) {
+                if (typeof sr.close === 'function') sr.close(r.tabId);
+              }
+            }
+            sr.openResource(makeResourceAddress(sid, pid), { revealIfOpened: true });
+          } catch (e) {}
+        }
+
         function register(svc) {
           if (!svc || typeof svc.registerTab !== 'function') return;
           ctx.effect(function () {
@@ -771,12 +944,25 @@ window.__ModuleLoader__.load({
               order: 45,
               single: false,
               createTab: function () {
-                return { tab: { id: 'ai-browser-' + Math.random().toString(36).slice(2, 8), title: 'AI 浏览器' } };
+                var nonce = 't-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+                return {
+                  tab: {
+                    id: 'ai-browser-' + nonce,
+                    title: 'AI 浏览器',
+                    meta: { nonce: nonce }
+                  }
+                };
               },
-              component: AiBrowserTab,
+              component: function (tabProps) {
+                return h(AiBrowserTab, Object.assign({}, tabProps, {
+                  isResource: false,
+                  onUpgradeToResource: upgradeToResource
+                }));
+              },
               onClose: function (tab, scope) {
                 var sid = (scope && scope.sessionId) ? String(scope.sessionId) : '';
                 var pid = (tab && tab.meta && tab.meta.pageId) ? String(tab.meta.pageId) : '';
+                if (!pid) return;
                 sendSidebarClosed(sid, pid);
               }
             });
