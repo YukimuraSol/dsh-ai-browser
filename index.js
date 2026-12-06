@@ -219,7 +219,8 @@ export function apply(ctx, config = {}) {
               await manager.setSidebarClosed(sid, boundPageId, { forceClose: true })
             }
           } catch (err) {
-            client.send({ type: 'error', message: err && err.message ? err.message : String(err) })
+            const rawMsg = err && err.message ? err.message : String(err)
+            client.send({ type: 'error', message: rawMsg.replace(/\x1b\[[0-9;]*m/g, '') })
           }
         })
 

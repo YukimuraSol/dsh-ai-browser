@@ -1146,13 +1146,37 @@ export class BrowserManager {
       }
       let targetUrl = String(url || '').trim()
       if (!targetUrl) throw new Error('url is required')
-      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(targetUrl)) targetUrl = 'https://' + targetUrl
+      const hasExplicitScheme = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|about:|data:|blob:|file:|javascript:)/i.test(targetUrl)
+      let fallbackHttpUrl = null
+      if (!hasExplicitScheme) {
+        const hostPart = targetUrl.split(/[/?#]/)[0]
+        const portMatch = hostPart.match(/:(\d+)$/)
+        const hasNonHttpsPort = !!(portMatch && portMatch[1] !== '443')
+        const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/i.test(hostPart)
+        if (isLocalHost || hasNonHttpsPort) {
+          targetUrl = 'http://' + targetUrl
+        } else {
+          fallbackHttpUrl = 'http://' + targetUrl
+          targetUrl = 'https://' + targetUrl
+        }
+      }
       if (!opts.fromUi) {
         await this.emitCursor(sessionId, this.viewport.width * 0.5, 42, `browser_open · ${targetUrl.slice(0, 24)}`, false, true, 'pointer')
       }
       const waitUntil = opts.waitUntil || 'domcontentloaded'
       const timeout = clampInt(opts.timeoutMs, 1000, 60000, 20000)
-      const resp = await page.goto(targetUrl, { waitUntil, timeout })
+      let resp
+      try {
+        resp = await page.goto(targetUrl, { waitUntil, timeout })
+      } catch (err) {
+        const msg = String((err && err.message) || err)
+        if (fallbackHttpUrl && /ERR_SSL_|ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_EMPTY_RESPONSE|ERR_HTTP2_PROTOCOL_ERROR|ERR_FAILED/i.test(msg)) {
+          targetUrl = fallbackHttpUrl
+          resp = await page.goto(targetUrl, { waitUntil, timeout })
+        } else {
+          throw err
+        }
+      }
       if (ts) {
         ts.savedUrl = page.url() || targetUrl
         this.broadcastTabState(s, ts)
