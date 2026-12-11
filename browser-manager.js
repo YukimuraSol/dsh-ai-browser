@@ -16,6 +16,10 @@ function clampInt(n, min, max, fallback) {
   return Math.max(min, Math.min(max, v))
 }
 
+function stripAnsi(s) {
+  return String(s || '').replace(/\x1b\[[0-9;]*m/g, '')
+}
+
 function loadPlaywright(playwrightPath) {
   const req = createRequire(import.meta.url)
   const candidates = []
@@ -653,6 +657,13 @@ export class BrowserManager {
       ts.screencastActive = false
       this.broadcastTabState(s, ts)
     })
+    p.on('crash', () => {
+      if (p !== ts.page) return
+      ts.page = null
+      ts.cdp = null
+      ts.screencastActive = false
+      this.broadcastTabState(s, ts)
+    })
   }
 
   async _attachPage(s, ts, p) {
@@ -1165,29 +1176,64 @@ export class BrowserManager {
       }
       const waitUntil = opts.waitUntil || 'domcontentloaded'
       const timeout = clampInt(opts.timeoutMs, 1000, 60000, 20000)
-      let resp
-      try {
-        resp = await page.goto(targetUrl, { waitUntil, timeout })
-      } catch (err) {
-        const msg = String((err && err.message) || err)
-        if (fallbackHttpUrl && /ERR_SSL_|ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_EMPTY_RESPONSE|ERR_HTTP2_PROTOCOL_ERROR|ERR_FAILED/i.test(msg)) {
-          targetUrl = fallbackHttpUrl
-          resp = await page.goto(targetUrl, { waitUntil, timeout })
-        } else {
+      let activePage = page
+      const gotoWithFallback = async (p) => {
+        try {
+          return await p.goto(targetUrl, { waitUntil, timeout })
+        } catch (err) {
+          const msg = stripAnsi((err && err.message) || err)
+          if (fallbackHttpUrl && /ERR_SSL_|ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_EMPTY_RESPONSE|ERR_HTTP2_PROTOCOL_ERROR|ERR_FAILED/i.test(msg)) {
+            targetUrl = fallbackHttpUrl
+            return await p.goto(targetUrl, { waitUntil, timeout })
+          }
           throw err
         }
       }
+      let resp = null
+      let downloadStarted = false
+      try {
+        resp = await gotoWithFallback(activePage)
+      } catch (err) {
+        const msg = stripAnsi((err && err.message) || err)
+        if (/Download is starting/i.test(msg)) {
+          downloadStarted = true
+        } else if (/Page crashed|Target closed|Target page, context or browser has been closed/i.test(msg)) {
+          try { if (ts.page) await ts.page.close().catch(() => {}) } catch {}
+          ts.page = null
+          ts.cdp = null
+          ts.screencastActive = false
+          activePage = await this.ensureStarted(sessionId, { pageId: ts ? ts.pageId : undefined, skipRestoreUrl: true, fromUi: !!opts.fromUi })
+          try {
+            resp = await gotoWithFallback(activePage)
+          } catch (retryErr) {
+            const retryMsg = stripAnsi((retryErr && retryErr.message) || retryErr)
+            if (/Download is starting/i.test(retryMsg)) {
+              downloadStarted = true
+            } else {
+              throw new Error(retryMsg)
+            }
+          }
+        } else {
+          throw new Error(msg)
+        }
+      }
       if (ts) {
-        ts.savedUrl = page.url() || targetUrl
+        ts.savedUrl = activePage.url() || targetUrl
         this.broadcastTabState(s, ts)
       }
-      return {
-        url: page.url(),
-        title: await page.title().catch(() => ''),
+      const out = {
+        url: activePage.url(),
+        title: await activePage.title().catch(() => ''),
         status: resp ? resp.status() : null,
         pageId: ts ? ts.pageId : null,
         viewport: { ...this.viewport, mode: this.viewportMode }
       }
+      if (downloadStarted) {
+        out.downloadStarted = true
+        out.requestedUrl = targetUrl
+        out.note = 'Navigation triggered a file download instead of rendering a page.'
+      }
+      return out
     })
   }
 
@@ -1207,7 +1253,18 @@ export class BrowserManager {
       const page = await this.ensureStarted(sessionId)
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_snapshot · 读取页面', false, false, 'pointer')
       const maxItems = clampInt(opts.maxItems, 10, 300, 120)
-      const data = await page.evaluate((limit) => {
+      const rootSelector = opts.selector ? String(opts.selector).trim() : ''
+      const data = await page.evaluate(({ limit, rootSel }) => {
+        const rootEl = rootSel ? document.querySelector(rootSel) : document
+        if (rootSel && !rootEl) {
+          return {
+            title: document.title || '',
+            url: location.href,
+            scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY), h: document.documentElement.scrollHeight },
+            rootNotFound: true,
+            items: []
+          }
+        }
         const isVisible = (el) => {
           const r = el.getBoundingClientRect()
           if (r.width <= 0 || r.height <= 0) return false
@@ -1279,7 +1336,7 @@ export class BrowserManager {
           }
           return ''
         }
-        const nodes = document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="tab"],[role="link"],[tabindex]')
+        const nodes = rootEl.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="tab"],[role="link"],[tabindex]')
         const modalItems = []
         const pageItems = []
         for (const el of nodes) {
@@ -1295,6 +1352,14 @@ export class BrowserManager {
           const label = labelHint(el)
           const rawHref = tag === 'a' ? (el.getAttribute('href') || el.href || '').trim() : ''
           const href = rawHref && !rawHref.toLowerCase().startsWith('javascript:') ? rawHref.slice(0, 140) : ''
+          const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')
+          const selectOpts = tag === 'select' && el.options
+            ? Array.from(el.options).slice(0, 30).map((opt) => ({
+                value: String(opt.value || '').slice(0, 60),
+                text: String(opt.text || '').trim().replace(/\s+/g, ' ').slice(0, 60),
+                ...(opt.selected ? { selected: true } : {})
+              }))
+            : null
           const item = {
             tag,
             selector: cssHint(el),
@@ -1302,6 +1367,8 @@ export class BrowserManager {
             ...(label && label !== text ? { label } : {}),
             ...(rawVal ? { value: rawVal } : {}),
             ...(href ? { href } : {}),
+            ...(disabled ? { disabled: true } : {}),
+            ...(selectOpts && selectOpts.length ? { options: selectOpts } : {}),
             box: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
           }
           const roleAttr = el.getAttribute('role')
@@ -1320,7 +1387,7 @@ export class BrowserManager {
           scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY), h: document.documentElement.scrollHeight },
           items
         }
-      }, maxItems)
+      }, { limit: maxItems, rootSel: rootSelector })
 
       const result = {
         ...data,
@@ -1334,16 +1401,28 @@ export class BrowserManager {
     })
   }
 
-  _resolveLocator(page, step, visibleOnly = true) {
+  _resolveLocator(page, step, visibleOnly = true, { first = true } = {}) {
     let loc
-    if (step.selector) loc = page.locator(step.selector)
-    else if (step.role) loc = page.getByRole(step.role, step.name ? { name: step.name } : undefined)
-    else if (step.text) loc = page.getByText(step.text, { exact: !!step.exact })
-    else throw new Error(`Step "${step.action}" requires selector, role, or text`)
-    if (visibleOnly && typeof loc.filter === 'function') {
-      return loc.filter({ visible: true }).first()
+    const textPattern = step.text
+      ? (step.exact
+          ? new RegExp('^\\s*' + String(step.text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*$')
+          : String(step.text))
+      : null
+    if (step.selector) {
+      loc = page.locator(step.selector)
+      if (textPattern) loc = loc.filter({ hasText: textPattern })
+    } else if (step.role) {
+      loc = page.getByRole(step.role, step.name ? { name: step.name } : undefined)
+      if (textPattern) loc = loc.filter({ hasText: textPattern })
+    } else if (step.text) {
+      loc = page.getByText(step.text, { exact: !!step.exact })
+    } else {
+      throw new Error(`Step "${step.action}" requires selector, role, or text`)
     }
-    return loc.first()
+    if (visibleOnly && typeof loc.filter === 'function') {
+      loc = loc.filter({ visible: true })
+    }
+    return first ? loc.first() : loc
   }
 
   async act(sessionId, steps = []) {
@@ -1370,6 +1449,9 @@ export class BrowserManager {
               const loc = this._resolveLocator(page, step)
               const b = await loc.boundingBox({ timeout })
               if (!b) throw new Error(`Visible element not found for click: ${targetDesc || '(unknown)'}`)
+              if (await loc.isDisabled({ timeout: 200 }).catch(() => false)) {
+                throw new Error(`Element is disabled for click: ${targetDesc || '(unknown)'}`)
+              }
               await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 点击 ${targetDesc}` : 'browser_act · 点击元素', true, glideMs, 'pointer')
               await loc.click({ timeout })
             }
@@ -1381,6 +1463,26 @@ export class BrowserManager {
             await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 输入 ${targetDesc}` : 'browser_act · 输入文本', false, glideMs, 'pointer')
             await loc.fill(String(step.value ?? ''), { timeout })
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'select') {
+            const loc = this._resolveLocator(page, step)
+            const b = await loc.boundingBox({ timeout })
+            if (!b) throw new Error(`Visible element not found for select: ${targetDesc || '(unknown)'}`)
+            await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 选择 ${targetDesc}` : 'browser_act · 选择选项', true, glideMs, 'pointer')
+            let selected
+            if (step.label !== undefined) {
+              selected = await loc.selectOption({ label: String(step.label) }, { timeout })
+            } else if (typeof step.index === 'number') {
+              selected = await loc.selectOption({ index: step.index }, { timeout })
+            } else if (step.value !== undefined) {
+              try {
+                selected = await loc.selectOption(String(step.value), { timeout })
+              } catch (selErr) {
+                selected = await loc.selectOption({ label: String(step.value) }, { timeout: Math.min(timeout, 500) }).catch(() => { throw selErr })
+              }
+            } else {
+              throw new Error('Step "select" requires value, label, or index')
+            }
+            results.push({ index: i, action, ok: true, selected, ms: Date.now() - t0 })
           } else if (action === 'press') {
             const key = String(step.key || 'Enter')
             await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || this.viewport.height * 0.5, `browser_act · 按键 ${key}`, false, 0, 'pointer')
@@ -1391,11 +1493,16 @@ export class BrowserManager {
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'hover') {
-            const loc = this._resolveLocator(page, step)
-            const b = await loc.boundingBox({ timeout })
-            if (!b) throw new Error(`Visible element not found for hover: ${targetDesc || '(unknown)'}`)
-            await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 悬停 ${targetDesc}` : 'browser_act · 悬停元素', false, glideMs, 'pointer')
-            await loc.hover({ timeout })
+            if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
+              await this.emitCursor(sessionId, step.x, step.y, 'browser_act · 悬停坐标', false, glideMs, 'pointer')
+              await page.mouse.move(step.x, step.y)
+            } else {
+              const loc = this._resolveLocator(page, step)
+              const b = await loc.boundingBox({ timeout })
+              if (!b) throw new Error(`Visible element not found for hover: ${targetDesc || '(unknown)'}`)
+              await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 悬停 ${targetDesc}` : 'browser_act · 悬停元素', false, glideMs, 'pointer')
+              await loc.hover({ timeout })
+            }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
@@ -1422,20 +1529,41 @@ export class BrowserManager {
             if (box) await this.emitCursor(sessionId, box.x + box.width / 2, box.y + box.height / 2, targetDesc ? `browser_act · 测量 ${targetDesc}` : 'browser_act · 测量坐标', false, glideMs, 'pointer')
             results.push({ index: i, action, ok: true, box, ms: Date.now() - t0 })
           } else if (action === 'text') {
-            const loc = this._resolveLocator(page, step)
-            const b = await loc.boundingBox({ timeout })
-            if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 读取 ${targetDesc}` : 'browser_act · 读取文本', false, glideMs, 'pointer')
-            const meta = await loc.evaluate((el) => ({
-              tag: el.tagName.toLowerCase(),
-              type: (el.getAttribute('type') || '').toLowerCase()
-            }))
-            let text = ''
-            if (meta.tag === 'input' || meta.tag === 'select' || meta.tag === 'textarea') {
-              text = meta.type === 'password' ? '' : await loc.inputValue({ timeout })
+            const maxChars = clampInt(step.maxChars, 100, 8000, 1500)
+            if (step.all) {
+              const loc = this._resolveLocator(page, step, true, { first: false })
+              await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 120, targetDesc ? `browser_act · 批量读取 ${targetDesc}` : 'browser_act · 批量读取文本', false, glideMs, 'pointer')
+              const texts = await loc.evaluateAll((els, cap) => {
+                return els.slice(0, 100).map((el) => {
+                  const tag = el.tagName.toLowerCase()
+                  const type = (el.getAttribute('type') || '').toLowerCase()
+                  let t = ''
+                  if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+                    t = type === 'password' ? '' : String(el.value ?? '')
+                  } else {
+                    t = String(el.innerText || '')
+                  }
+                  return t.trim().slice(0, cap)
+                })
+              }, maxChars)
+              results.push({ index: i, action, ok: true, count: texts.length, texts, ms: Date.now() - t0 })
             } else {
-              text = await loc.innerText({ timeout })
+              const loc = this._resolveLocator(page, step)
+              await loc.waitFor({ state: 'visible', timeout })
+              const b = await loc.boundingBox({ timeout: Math.min(timeout, 250) }).catch(() => null)
+              if (b) await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 读取 ${targetDesc}` : 'browser_act · 读取文本', false, glideMs, 'pointer')
+              const meta = await loc.evaluate((el) => ({
+                tag: el.tagName.toLowerCase(),
+                type: (el.getAttribute('type') || '').toLowerCase()
+              }))
+              let text = ''
+              if (meta.tag === 'input' || meta.tag === 'select' || meta.tag === 'textarea') {
+                text = meta.type === 'password' ? '' : await loc.inputValue({ timeout })
+              } else {
+                text = await loc.innerText({ timeout })
+              }
+              results.push({ index: i, action, ok: true, text: text.slice(0, maxChars), ms: Date.now() - t0 })
             }
-            results.push({ index: i, action, ok: true, text: text.slice(0, 500), ms: Date.now() - t0 })
           } else if (action === 'dialog') {
             if (!Array.isArray(s.pendingDialog)) s.pendingDialog = []
             s.pendingDialog.push({
@@ -1447,10 +1575,11 @@ export class BrowserManager {
             throw new Error(`Unsupported action: ${action}`)
           }
         } catch (err) {
-          results.push({ index: i, action, ok: false, error: err.message, ms: Date.now() - t0 })
+          const cleanErr = stripAnsi((err && err.message) || err)
+          results.push({ index: i, action, ok: false, error: cleanErr, ms: Date.now() - t0 })
           if (step.stopOnError !== false) {
             this.broadcastSessionStates(sessionId)
-            throw new Error(`browser_act step #${i} (${action}) failed: ${err.message}`)
+            throw new Error(`browser_act step #${i} (${action}) failed: ${cleanErr}`)
           }
         }
       }

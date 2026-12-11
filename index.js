@@ -241,7 +241,7 @@ export function apply(ctx, config = {}) {
       properties: {},
       description: 'Structured JSON result from DSH AI browser.'
     },
-    render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
+    render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
   }
   const jsonWithOptionalImageOutput = {
     schema: {
@@ -253,11 +253,11 @@ export function apply(ctx, config = {}) {
     render: (_args, value) => {
       if (value && typeof value === 'object' && value.image && value.image.attachmentId) {
         return [
-          { type: 'text', text: JSON.stringify(value, null, 2) },
+          { type: 'text', text: JSON.stringify(value) },
           { type: 'image', attachment: value.image }
         ]
       }
-      return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
+      return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
     }
   }
 
@@ -355,12 +355,14 @@ export function apply(ctx, config = {}) {
     timeoutMs: 20000,
     parameters: {
       maxItems: { type: 'number', description: 'Max interactive elements to return (default 120, max 300).' },
+      selector: { type: 'string', description: 'Optional CSS selector to scope the snapshot to a subtree (reduces output size on large pages).' },
       includeScreenshot: { type: 'boolean', description: 'Also save a PNG screenshot, return its path, and attach the image directly when supported.' }
     },
     output: jsonWithOptionalImageOutput,
     execute: async (args, exec) => {
       const res = await manager.snapshot(sessionIdOf(exec && exec.agent), {
         maxItems: args.maxItems,
+        selector: args.selector,
         includeScreenshot: !!args.includeScreenshot
       })
       if (args.includeScreenshot && res && res.screenshotPath) {
@@ -373,7 +375,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_act',
-    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, press, hover, scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt).',
+    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, select, press, hover, scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt).',
     timeoutMs: 60000,
     parameters: {
       steps: {
@@ -384,21 +386,25 @@ export function apply(ctx, config = {}) {
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { type: 'string', required: true, description: 'click | fill | press | hover | scroll | wait | box | text | dialog' },
-            selector: { type: 'string', description: 'CSS or Playwright selector (supports :has(), :text-is(); also works with action="scroll" for a nested container).' },
+            action: { type: 'string', required: true, description: 'click | fill | select | press | hover | scroll | wait | box | text | dialog' },
+            selector: { type: 'string', description: 'CSS or Playwright selector (supports :has(), :text-is(); can be combined with text/exact to filter by text; also works with action="scroll" for a nested container).' },
             role: { type: 'string', description: 'ARIA role for getByRole.' },
             name: { type: 'string', description: 'Accessible name paired with role.' },
-            text: { type: 'string', description: 'Text for getByText.' },
-            exact: { type: 'boolean', description: 'Exact text match when using text locator.' },
-            value: { type: 'string', description: 'Input text for fill.' },
+            text: { type: 'string', description: 'Text for getByText (or combined with selector/role as a text filter).' },
+            exact: { type: 'boolean', description: 'Exact text match when using text locator or selector+text filter.' },
+            value: { type: 'string', description: 'Input text for fill, or option value for select.' },
+            label: { type: 'string', description: 'Option label text for action="select".' },
+            index: { type: 'number', description: '0-based option index for action="select".' },
+            all: { type: 'boolean', description: 'For action="text": true to return texts[] of all matching visible elements (returns [] immediately if none match).' },
+            maxChars: { type: 'number', description: 'For action="text": max characters per item (default 1500, max 8000).' },
             key: { type: 'string', description: 'Key name for press (e.g. Enter, Escape).' },
             dx: { type: 'number', description: 'Horizontal scroll delta for scroll.' },
             dy: { type: 'number', description: 'Vertical scroll delta for scroll.' },
             ms: { type: 'number', description: 'Delay milliseconds for wait (omit when waiting on selector/role/text).' },
             accept: { type: 'boolean', description: 'For action="dialog": true to accept/OK (default), false to dismiss/Cancel.' },
             promptText: { type: 'string', description: 'For action="dialog": text to enter into a prompt() dialog.' },
-            x: { type: 'number', description: 'Optional viewport X coordinate for click.' },
-            y: { type: 'number', description: 'Optional viewport Y coordinate for click.' },
+            x: { type: 'number', description: 'Optional viewport X coordinate for click or hover.' },
+            y: { type: 'number', description: 'Optional viewport Y coordinate for click or hover.' },
             timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 1000, or 4500 for action="wait").' },
             stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Only set false for probing optional elements, paired with short timeoutMs.' }
           }

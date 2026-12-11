@@ -119,6 +119,70 @@ async function run() {
     assert.equal(actRes.results.length, 3)
     console.log('   OK modal-first snapshot & fast-fail batch act verified')
 
+    console.log('4b. Testing selector+text combo, snapshot(selector/disabled/options), select, hover(xy), text(all), fast-fail disabled & ANSI strip...')
+    const testHtml = `<!doctype html><html><body>
+      <div id="outside"><button class="btn">Ignored</button></div>
+      <div id="panel">
+        <button class="btn" onclick="document.getElementById('out').textContent='first'">First</button>
+        <button class="btn" onclick="document.getElementById('out').textContent='second'">Second</button>
+        <button id="dis-btn" disabled>DisabledBtn</button>
+        <select id="sel" onchange="document.getElementById('out').textContent=this.value">
+          <option value="opt1">Option One</option>
+          <option value="opt2">Option Two</option>
+        </select>
+        <div id="hover-box" style="width:120px;height:40px;background:#ccc" onmouseenter="document.getElementById('out').textContent='hovered'">HoverTarget</div>
+        <div class="item">Alpha</div>
+        <div class="item">Beta</div>
+        <div id="out">init</div>
+      </div>
+    </body></html>`
+    await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(testHtml))
+    const scopedSnap = await mgr.snapshot('sessionA', { selector: '#panel' })
+    assert.ok(!scopedSnap.items.some((i) => i.text === 'Ignored'), 'Scoped snapshot must exclude outside elements')
+    const disItem = scopedSnap.items.find((i) => i.selector === '#dis-btn')
+    assert.equal(disItem?.disabled, true, 'Snapshot must mark disabled button')
+    const selItem = scopedSnap.items.find((i) => i.selector === '#sel')
+    assert.equal(selItem?.options?.length, 2, 'Snapshot must include select options')
+
+    // selector + text combo hits 2nd button, not 1st
+    await mgr.act('sessionA', [{ action: 'click', selector: '#panel button.btn', text: 'Second', exact: true }])
+    let outRes = await mgr.act('sessionA', [{ action: 'text', selector: '#out' }])
+    assert.equal(outRes.results[0].text, 'second')
+
+    // select action by label
+    const selRes = await mgr.act('sessionA', [{ action: 'select', selector: '#sel', label: 'Option Two' }])
+    assert.deepEqual(selRes.results[0].selected, ['opt2'])
+
+    // hover by x,y coordinates
+    const boxRes = await mgr.act('sessionA', [{ action: 'box', selector: '#hover-box' }])
+    const hb = boxRes.results[0].box
+    await mgr.act('sessionA', [{ action: 'hover', x: hb.x + hb.width / 2, y: hb.y + hb.height / 2 }])
+    outRes = await mgr.act('sessionA', [{ action: 'text', selector: '#out' }])
+    assert.equal(outRes.results[0].text, 'hovered')
+
+    // text all: true (matched & empty)
+    const allTexts = await mgr.act('sessionA', [
+      { action: 'text', selector: '.item', all: true, maxChars: 2000 },
+      { action: 'text', selector: '.nonexistent-cls', all: true }
+    ])
+    assert.deepEqual(allTexts.results[0].texts, ['Alpha', 'Beta'])
+    assert.equal(allTexts.results[0].count, 2)
+    assert.deepEqual(allTexts.results[1].texts, [])
+    assert.equal(allTexts.results[1].count, 0)
+
+    // disabled click fast-fail (< 600ms even with 3000ms timeoutMs) & no ANSI codes
+    const tDis = Date.now()
+    let disErr = ''
+    try {
+      await mgr.act('sessionA', [{ action: 'click', selector: '#dis-btn', timeoutMs: 3000 }])
+    } catch (err) {
+      disErr = err.message
+    }
+    assert.ok(/disabled/i.test(disErr), 'Disabled click should fail with disabled error: ' + disErr)
+    assert.ok(!/\x1b\[/.test(disErr), 'Error must not contain ANSI escape codes')
+    assert.ok(Date.now() - tDis < 1500, 'Disabled click should fast-fail before timeoutMs')
+    console.log('   OK P0+P1 act/snapshot improvements verified')
+
     console.log('5. Testing multi-sidebar viewport conflict & follow->desktop degradation...')
     await mgr.manageControl('sessionA', 'viewport', { viewport: 'follow' })
     await mgr.setViewportMode('follow', { width: 820, height: 700 })
