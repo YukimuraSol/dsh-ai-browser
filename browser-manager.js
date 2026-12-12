@@ -3,8 +3,6 @@ import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-const FALLBACK_PLAYWRIGHT_PATH = 'D:\\cursor编程文件\\工作区1相关\\工作区1\\node_modules\\playwright-core'
-
 export const VIEWPORT_PRESETS = {
   desktop: { width: 1440, height: 900 },
   mobile: { width: 390, height: 844 }
@@ -25,7 +23,7 @@ function loadPlaywright(playwrightPath) {
   const candidates = []
   if (playwrightPath) candidates.push(playwrightPath)
   if (process.env.DSH_AI_BROWSER_PLAYWRIGHT_PATH) candidates.push(process.env.DSH_AI_BROWSER_PLAYWRIGHT_PATH)
-  candidates.push('playwright-core', 'playwright', FALLBACK_PLAYWRIGHT_PATH)
+  candidates.push('playwright-core', 'playwright')
   let lastErr = null
   for (const id of candidates) {
     try {
@@ -607,9 +605,10 @@ export class BrowserManager {
       return { executablePath: this.executablePath, source }
     }
     const { mod: pw, pkgDir } = loadPlaywright(this.playwrightPath)
-    // Check default Playwright cache or previously auto-installed browsersDir first
+    // Check default Playwright cache or previously auto-installed browsersDir first (without mutating global env)
+    const prevBrowsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH
     try {
-      if (existsSync(this.browsersDir) && !process.env.PLAYWRIGHT_BROWSERS_PATH) {
+      if (existsSync(this.browsersDir) && !prevBrowsersPath) {
         process.env.PLAYWRIGHT_BROWSERS_PATH = this.browsersDir
       }
       const cached = pw.chromium.executablePath()
@@ -617,7 +616,10 @@ export class BrowserManager {
         this.browserSource = 'playwright-cache'
         return { executablePath: cached, source: 'playwright-cache' }
       }
-    } catch {}
+    } catch {} finally {
+      if (prevBrowsersPath === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH
+      else process.env.PLAYWRIGHT_BROWSERS_PATH = prevBrowsersPath
+    }
     // Check system-installed Chrome / Edge / Chromium (zero download)
     const sys = detectSystemBrowser()
     if (sys) {
@@ -642,8 +644,15 @@ export class BrowserManager {
         else res()
       })
     })
-    process.env.PLAYWRIGHT_BROWSERS_PATH = this.browsersDir
-    const installed = pw.chromium.executablePath()
+    let installed = null
+    const prevAfter = process.env.PLAYWRIGHT_BROWSERS_PATH
+    try {
+      process.env.PLAYWRIGHT_BROWSERS_PATH = this.browsersDir
+      installed = pw.chromium.executablePath()
+    } finally {
+      if (prevAfter === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH
+      else process.env.PLAYWRIGHT_BROWSERS_PATH = prevAfter
+    }
     if (!installed || !existsSync(installed)) {
       throw new Error('Chromium auto-install completed but executable was not found')
     }
@@ -976,39 +985,47 @@ export class BrowserManager {
     const ts = this._getTabState(s, pageId) || this._getActiveTabState(s)
     if (!ts || !ts.cdp || page.isClosed()) return
     const kind = msg.kind
-    if (kind === 'mouse') {
-      const x = clampInt(msg.x, 0, this.viewport.width, 0)
-      const y = clampInt(msg.y, 0, this.viewport.height, 0)
-      await ts.cdp.send('Input.dispatchMouseEvent', {
-        type: msg.eventType,
-        x,
-        y,
-        button: msg.button || 'left',
-        clickCount: msg.clickCount || (msg.eventType === 'mouseMoved' ? 0 : 1),
-        modifiers: msg.modifiers || 0
-      })
-    } else if (kind === 'wheel') {
-      const x = clampInt(msg.x, 0, this.viewport.width, 0)
-      const y = clampInt(msg.y, 0, this.viewport.height, 0)
-      await ts.cdp.send('Input.dispatchMouseEvent', {
-        type: 'mouseWheel',
-        x,
-        y,
-        deltaX: Number(msg.deltaX) || 0,
-        deltaY: Number(msg.deltaY) || 0,
-        modifiers: msg.modifiers || 0
-      })
-    } else if (kind === 'key') {
-      await ts.cdp.send('Input.dispatchKeyEvent', {
-        type: msg.eventType,
-        key: msg.key || '',
-        code: msg.code || '',
-        text: msg.text || undefined,
-        windowsVirtualKeyCode: msg.keyCode || 0,
-        modifiers: msg.modifiers || 0
-      })
-    } else if (kind === 'insertText' && typeof msg.text === 'string' && msg.text.length > 0) {
-      await ts.cdp.send('Input.insertText', { text: msg.text })
+    try {
+      if (kind === 'mouse') {
+        const x = clampInt(msg.x, 0, this.viewport.width, 0)
+        const y = clampInt(msg.y, 0, this.viewport.height, 0)
+        await ts.cdp.send('Input.dispatchMouseEvent', {
+          type: msg.eventType,
+          x,
+          y,
+          button: msg.button || 'left',
+          clickCount: msg.clickCount || (msg.eventType === 'mouseMoved' ? 0 : 1),
+          modifiers: msg.modifiers || 0
+        })
+      } else if (kind === 'wheel') {
+        const x = clampInt(msg.x, 0, this.viewport.width, 0)
+        const y = clampInt(msg.y, 0, this.viewport.height, 0)
+        await ts.cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseWheel',
+          x,
+          y,
+          deltaX: Number(msg.deltaX) || 0,
+          deltaY: Number(msg.deltaY) || 0,
+          modifiers: msg.modifiers || 0
+        })
+      } else if (kind === 'key') {
+        await ts.cdp.send('Input.dispatchKeyEvent', {
+          type: msg.eventType,
+          key: msg.key || '',
+          code: msg.code || '',
+          text: msg.text || undefined,
+          windowsVirtualKeyCode: msg.keyCode || 0,
+          modifiers: msg.modifiers || 0
+        })
+      } else if (kind === 'insertText' && typeof msg.text === 'string' && msg.text.length > 0) {
+        await ts.cdp.send('Input.insertText', { text: msg.text })
+      }
+    } catch (err) {
+      // Transient CDP errors (e.g. Internal error / Target closed during navigation) must not surface red banners to the UI
+      const m = String((err && err.message) || err)
+      if (/Target closed|Session closed|Page crashed/i.test(m) && !this._isPageAlive(ts)) {
+        ts.cdp = null
+      }
     }
   }
 

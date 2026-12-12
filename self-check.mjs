@@ -282,7 +282,19 @@ async function run() {
     assert.equal(imeVal.results[0].text, '你好世界', 'IME insertText must type Chinese characters into input')
     const resolvedBrowser = await mgr.resolveBrowserLaunch({ allowInstall: false })
     assert.ok(resolvedBrowser && resolvedBrowser.executablePath && existsSync(resolvedBrowser.executablePath), 'resolveBrowserLaunch must auto-detect a browser')
-    console.log('   OK takeover UI navigation, IME Chinese insertText & auto browser detection verified (' + resolvedBrowser.source + ')')
+    // Verify resolveBrowserLaunch does not leak PLAYWRIGHT_BROWSERS_PATH globally
+    const beforeEnv = process.env.PLAYWRIGHT_BROWSERS_PATH
+    await mgr.resolveBrowserLaunch({ allowInstall: false })
+    assert.equal(process.env.PLAYWRIGHT_BROWSERS_PATH, beforeEnv, 'resolveBrowserLaunch must not mutate global PLAYWRIGHT_BROWSERS_PATH')
+    // Verify handleInput swallows transient CDP errors without throwing
+    mgr.setTakeover('sessionA', true)
+    const tsA = mgr._getActiveTabState(mgr._getSession('sessionA'))
+    const realCdp = tsA.cdp
+    tsA.cdp = { send: async () => { throw new Error('Protocol error (Input.dispatchMouseEvent): Internal error') } }
+    await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mouseMoved', x: 10, y: 10 })
+    tsA.cdp = realCdp
+    mgr.setTakeover('sessionA', false)
+    console.log('   OK takeover UI navigation, IME Chinese insertText, CDP error guard & auto browser detection verified (' + resolvedBrowser.source + ')')
 
     await mgr.open('sessionB', 'about:blank')
     await mgr.closeSession('sessionA')
