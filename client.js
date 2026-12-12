@@ -1172,38 +1172,40 @@ window.__ModuleLoader__.load({
         function register(svc) {
           if (!svc || typeof svc.registerTab !== 'function') return;
           bsRef.svc = svc;
-          ctx.effect(function () {
-            return svc.registerTab({
-              id: 'ai-browser',
-              title: 'AI 浏览器',
-              description: 'Playwright/CDP 实时交互浏览器，支持 AI PTC 操控与人工接管',
-              icon: BrowserIcon,
-              order: 45,
-              single: false,
-              createTab: function () {
-                var nonce = 't-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
-                return {
-                  tab: {
-                    id: 'ai-browser-' + nonce,
-                    title: 'AI 浏览器',
-                    meta: { nonce: nonce }
-                  }
-                };
-              },
-              component: function (tabProps) {
-                return h(AiBrowserTab, Object.assign({}, tabProps, {
-                  isResource: false,
-                  onUpgradeToResource: upgradeToResource
-                }));
-              },
-              onClose: function (tab, scope) {
-                var sid = (scope && scope.sessionId) ? String(scope.sessionId) : '';
-                var pid = (tab && tab.meta && tab.meta.pageId) ? String(tab.meta.pageId) : '';
-                if (!pid) return;
-                sendSidebarClosed(sid, pid);
-              }
-            });
-          }, 'dsh-ai-browser: register sidebar tab');
+          if (!resourceTypeReady) {
+            ctx.effect(function () {
+              return svc.registerTab({
+                id: 'ai-browser',
+                title: 'AI 浏览器',
+                description: 'Playwright/CDP 实时交互浏览器，支持 AI PTC 操控与人工接管',
+                icon: BrowserIcon,
+                order: 45,
+                single: false,
+                createTab: function () {
+                  var nonce = 't-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+                  return {
+                    tab: {
+                      id: 'ai-browser-' + nonce,
+                      title: 'AI 浏览器',
+                      meta: { nonce: nonce }
+                    }
+                  };
+                },
+                component: function (tabProps) {
+                  return h(AiBrowserTab, Object.assign({}, tabProps, {
+                    isResource: false,
+                    onUpgradeToResource: upgradeToResource
+                  }));
+                },
+                onClose: function (tab, scope) {
+                  var sid = (scope && scope.sessionId) ? String(scope.sessionId) : '';
+                  var pid = (tab && tab.meta && tab.meta.pageId) ? String(tab.meta.pageId) : '';
+                  if (!pid) return;
+                  sendSidebarClosed(sid, pid);
+                }
+              });
+            }, 'dsh-ai-browser: register sidebar tab');
+          }
 
           if (typeof svc.subscribeState === 'function') {
             ctx.effect(function () {
