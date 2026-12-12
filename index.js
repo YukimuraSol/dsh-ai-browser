@@ -45,6 +45,7 @@ export function apply(ctx, config = {}) {
     playwrightPath: config.playwrightPath,
     profileDir: config.profileDir || join(dshHome, 'ai-browser-profile'),
     shotsDir: config.shotsDir || join(dshHome, 'ai-browser-shots'),
+    browsersDir: config.browsersDir || join(dshHome, 'ai-browser-browsers'),
     defaultViewportMode: config.defaultViewportMode || 'follow',
     screencastQuality: config.screencastQuality ?? 75,
     maxFps: config.maxFps ?? 15
@@ -220,7 +221,9 @@ export function apply(ctx, config = {}) {
             }
           } catch (err) {
             const rawMsg = err && err.message ? err.message : String(err)
-            client.send({ type: 'error', message: rawMsg.replace(/\x1b\[[0-9;]*m/g, '') })
+            if (!/manual human takeover mode/i.test(rawMsg)) {
+              client.send({ type: 'error', message: rawMsg.replace(/\x1b\[[0-9;]*m/g, '') })
+            }
           }
         })
 

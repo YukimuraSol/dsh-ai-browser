@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module'
+import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
-const DEFAULT_EXECUTABLE_PATH = 'D:\\OpenCode\\playwright-browsers\\chromium-1248\\chrome-win64\\chrome.exe'
-const DEFAULT_PLAYWRIGHT_PATH = 'D:\\cursor编程文件\\工作区1相关\\工作区1\\node_modules\\playwright-core'
+const FALLBACK_PLAYWRIGHT_PATH = 'D:\\cursor编程文件\\工作区1相关\\工作区1\\node_modules\\playwright-core'
 
 export const VIEWPORT_PRESETS = {
   desktop: { width: 1440, height: 900 },
@@ -24,12 +24,13 @@ function loadPlaywright(playwrightPath) {
   const req = createRequire(import.meta.url)
   const candidates = []
   if (playwrightPath) candidates.push(playwrightPath)
-  candidates.push(DEFAULT_PLAYWRIGHT_PATH, 'playwright-core', 'playwright')
+  if (process.env.DSH_AI_BROWSER_PLAYWRIGHT_PATH) candidates.push(process.env.DSH_AI_BROWSER_PLAYWRIGHT_PATH)
+  candidates.push('playwright-core', 'playwright', FALLBACK_PLAYWRIGHT_PATH)
   let lastErr = null
   for (const id of candidates) {
     try {
       const mod = req(id)
-      if (mod && mod.chromium) return mod
+      if (mod && mod.chromium) return { mod, pkgDir: dirname(req.resolve(id + '/package.json')) }
     } catch (err) {
       lastErr = err
     }
@@ -37,12 +38,48 @@ function loadPlaywright(playwrightPath) {
   throw new Error(`Unable to resolve playwright-core: ${lastErr ? lastErr.message : 'not found'}`)
 }
 
+function detectSystemBrowser() {
+  const candidates = []
+  if (process.platform === 'win32') {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files'
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
+    const local = process.env.LOCALAPPDATA || ''
+    candidates.push(
+      { source: 'system-chrome', path: join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe') },
+      { source: 'system-chrome', path: join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe') },
+      ...(local ? [{ source: 'system-chrome', path: join(local, 'Google', 'Chrome', 'Application', 'chrome.exe') }] : []),
+      { source: 'system-edge', path: join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe') },
+      { source: 'system-edge', path: join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe') }
+    )
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      { source: 'system-chrome', path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
+      { source: 'system-edge', path: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' },
+      { source: 'system-chromium', path: '/Applications/Chromium.app/Contents/MacOS/Chromium' }
+    )
+  } else {
+    candidates.push(
+      { source: 'system-chrome', path: '/usr/bin/google-chrome' },
+      { source: 'system-chrome', path: '/usr/bin/google-chrome-stable' },
+      { source: 'system-edge', path: '/usr/bin/microsoft-edge' },
+      { source: 'system-chromium', path: '/usr/bin/chromium' },
+      { source: 'system-chromium', path: '/usr/bin/chromium-browser' }
+    )
+  }
+  for (const c of candidates) {
+    if (c.path && existsSync(c.path)) return c
+  }
+  return null
+}
+
 export class BrowserManager {
   constructor(options = {}) {
-    this.executablePath = options.executablePath || DEFAULT_EXECUTABLE_PATH
-    this.playwrightPath = options.playwrightPath || DEFAULT_PLAYWRIGHT_PATH
+    this.executablePath = options.executablePath || process.env.DSH_AI_BROWSER_EXECUTABLE || ''
+    this.playwrightPath = options.playwrightPath || ''
     this.profileDir = options.profileDir || join(process.cwd(), 'ai-browser-profile')
     this.shotsDir = options.shotsDir || join(process.cwd(), 'ai-browser-shots')
+    this.browsersDir = options.browsersDir || join(process.cwd(), 'ai-browser-browsers')
+    this.browserSource = null
     this.screencastQuality = clampInt(options.screencastQuality, 25, 95, 75)
     this.maxFps = clampInt(options.maxFps, 1, 30, 15)
 
@@ -222,7 +259,8 @@ export class BrowserManager {
       humanTakeover: s.humanTakeover,
       agentRunning: s.agentRunning,
       sidebarVisible: ts ? this._hasVisibleClient(ts) : false,
-      clients: ts ? ts.clients.size : 0
+      clients: ts ? ts.clients.size : 0,
+      browserSource: this.browserSource
     }
   }
 
@@ -562,11 +600,63 @@ export class BrowserManager {
     return this._launchPromise
   }
 
+  async resolveBrowserLaunch({ allowInstall = true } = {}) {
+    if (this.executablePath && existsSync(this.executablePath)) {
+      const source = process.env.DSH_AI_BROWSER_EXECUTABLE === this.executablePath ? 'env' : 'config'
+      this.browserSource = source
+      return { executablePath: this.executablePath, source }
+    }
+    const { mod: pw, pkgDir } = loadPlaywright(this.playwrightPath)
+    // Check default Playwright cache or previously auto-installed browsersDir first
+    try {
+      if (existsSync(this.browsersDir) && !process.env.PLAYWRIGHT_BROWSERS_PATH) {
+        process.env.PLAYWRIGHT_BROWSERS_PATH = this.browsersDir
+      }
+      const cached = pw.chromium.executablePath()
+      if (cached && existsSync(cached)) {
+        this.browserSource = 'playwright-cache'
+        return { executablePath: cached, source: 'playwright-cache' }
+      }
+    } catch {}
+    // Check system-installed Chrome / Edge / Chromium (zero download)
+    const sys = detectSystemBrowser()
+    if (sys) {
+      this.browserSource = sys.source
+      return { executablePath: sys.path, source: sys.source }
+    }
+    if (!allowInstall) {
+      return { executablePath: null, source: null }
+    }
+    // Fallback: auto-install Playwright Chromium into browsersDir
+    mkdirSync(this.browsersDir, { recursive: true })
+    const cliPath = join(pkgDir, 'cli.js')
+    if (!existsSync(cliPath)) {
+      throw new Error('No browser executable found and playwright-core cli.js is missing')
+    }
+    await new Promise((res, rej) => {
+      execFile(process.execPath, [cliPath, 'install', 'chromium'], {
+        env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: this.browsersDir },
+        timeout: 300000
+      }, (err, _stdout, stderr) => {
+        if (err) rej(new Error(`Auto-installing Chromium failed: ${stripAnsi(stderr || err.message)}`))
+        else res()
+      })
+    })
+    process.env.PLAYWRIGHT_BROWSERS_PATH = this.browsersDir
+    const installed = pw.chromium.executablePath()
+    if (!installed || !existsSync(installed)) {
+      throw new Error('Chromium auto-install completed but executable was not found')
+    }
+    this.browserSource = 'auto-installed'
+    return { executablePath: installed, source: 'auto-installed' }
+  }
+
   async _launch() {
-    const pw = loadPlaywright(this.playwrightPath)
+    const { mod: pw } = loadPlaywright(this.playwrightPath)
     mkdirSync(this.profileDir, { recursive: true })
     mkdirSync(this.shotsDir, { recursive: true })
 
+    const resolved = await this.resolveBrowserLaunch({ allowInstall: true })
     const launchOpts = {
       headless: true,
       viewport: this._resolveViewport(),
@@ -577,8 +667,8 @@ export class BrowserManager {
         '--no-default-browser-check'
       ]
     }
-    if (this.executablePath && existsSync(this.executablePath)) {
-      launchOpts.executablePath = this.executablePath
+    if (resolved && resolved.executablePath && existsSync(resolved.executablePath)) {
+      launchOpts.executablePath = resolved.executablePath
     }
 
     this.context = await pw.chromium.launchPersistentContext(this.profileDir, launchOpts)
@@ -1133,7 +1223,14 @@ export class BrowserManager {
   }
 
   async open(sessionId, url, opts = {}) {
-    return this._withAiLock(sessionId, `open ${url}`, async (s) => {
+    if (opts && opts.fromUi) {
+      const s = this._getSession(sessionId)
+      return this._openInner(s, sessionId, url, opts)
+    }
+    return this._withAiLock(sessionId, `open ${url}`, (s) => this._openInner(s, sessionId, url, opts))
+  }
+
+  async _openInner(s, sessionId, url, opts = {}) {
       if (opts.viewport) {
         if (typeof opts.viewport === 'string') {
           await this.setViewportMode(opts.viewport)
@@ -1234,7 +1331,6 @@ export class BrowserManager {
         out.note = 'Navigation triggered a file download instead of rendering a page.'
       }
       return out
-    })
   }
 
   async navigateNav(sessionId, pageId, action) {

@@ -268,6 +268,22 @@ async function run() {
     assert.ok((await mgr.getStatus('sessionA')).url.includes('starfallmiracle.top'))
     mgr.setClientVisible('sessionA', clientA, true)
 
+    // AI open is blocked in takeover, while user UI open (fromUi: true) & IME insertText succeed
+    mgr.setTakeover('sessionA', true)
+    let aiOpenBlocked = false
+    try { await mgr.open('sessionA', 'about:blank') } catch (err) { aiOpenBlocked = /takeover/i.test(err.message) }
+    assert.ok(aiOpenBlocked, 'AI open should remain blocked during takeover')
+    const imeHtml = '<!doctype html><html><body><input id="ime-in" autofocus style="width:200px;height:30px"></body></html>'
+    const uiOpenRes = await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(imeHtml), { fromUi: true })
+    assert.ok(uiOpenRes.url.startsWith('data:text/html'), 'UI open (fromUi: true) must succeed during takeover')
+    await mgr.handleInput('sessionA', clientA.pageId, { kind: 'insertText', text: '你好世界' })
+    mgr.setTakeover('sessionA', false)
+    const imeVal = await mgr.act('sessionA', [{ action: 'text', selector: '#ime-in' }])
+    assert.equal(imeVal.results[0].text, '你好世界', 'IME insertText must type Chinese characters into input')
+    const resolvedBrowser = await mgr.resolveBrowserLaunch({ allowInstall: false })
+    assert.ok(resolvedBrowser && resolvedBrowser.executablePath && existsSync(resolvedBrowser.executablePath), 'resolveBrowserLaunch must auto-detect a browser')
+    console.log('   OK takeover UI navigation, IME Chinese insertText & auto browser detection verified (' + resolvedBrowser.source + ')')
+
     await mgr.open('sessionB', 'about:blank')
     await mgr.closeSession('sessionA')
     assert.ok(mgr.context, 'Chromium should stay alive while sessionB still has a tab')
