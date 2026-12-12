@@ -1216,14 +1216,14 @@ window.__ModuleLoader__.load({
           }
         }
 
-        var immediate = ctx.betterSidebar || (typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null);
+        var immediate = typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null;
         if (immediate) {
           register(immediate);
           return;
         }
         if (typeof ctx.inject === 'function') {
           ctx.inject(['betterSidebar'], function (subCtx) {
-            register(subCtx.betterSidebar || (typeof subCtx.get === 'function' ? subCtx.get('betterSidebar') : null));
+            register(typeof subCtx.get === 'function' ? subCtx.get('betterSidebar') : subCtx.betterSidebar);
           });
         }
       }
