@@ -963,12 +963,7 @@ window.__ModuleLoader__.load({
 
     return {
       name: 'dsh-ai-browser',
-      inject: {
-        betterSidebar: { required: false },
-        sidebarRightTabs: { required: false },
-        sidebarRight: { required: false },
-        slots: { required: false }
-      },
+      inject: ['sidebarRightTabs', 'sidebarRight', 'slots'],
       apply: function (ctx) {
         var ctrlWsRef = { ws: null };
         var srRef = { sr: null };
