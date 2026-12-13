@@ -116,7 +116,9 @@ export class BrowserManager {
         agentRunning: false,
         aiCursor: { visible: false, x: 0, y: 0, label: '', mode: 'thinking', at: 0 },
         _lastPointerAt: 0,
-        _thinkingTimer: null
+        _thinkingTimer: null,
+        _mouseDownButton: null,
+        _mouseKeepPressed: false
       }
       this.sessions.set(sid, s)
     }
@@ -382,6 +384,7 @@ export class BrowserManager {
     s.agentRunning = next
     if (!next) {
       this.hideCursor(sessionId)
+      this._releaseMouseIfHeld(s).catch(() => {})
     }
     for (const ts of s.tabStates) {
       this._scheduleSuspendCheck(s, ts)
@@ -971,10 +974,26 @@ export class BrowserManager {
     throw new Error(`Unsupported control action: ${action}`)
   }
 
+  async _releaseMouseIfHeld(s, pageOverride = null) {
+    const btn = s && s._mouseDownButton
+    if (!btn) return null
+    s._mouseDownButton = null
+    s._mouseKeepPressed = false
+    const ts = this._getActiveTabState(s)
+    const p = pageOverride || (this._isPageAlive(ts) ? ts.page : null)
+    if (p && !p.isClosed()) {
+      await p.mouse.up({ button: btn }).catch(() => {})
+    }
+    return btn
+  }
+
   setTakeover(sessionId, flag) {
     const s = this._getSession(sessionId)
     s.humanTakeover = !!flag
-    if (s.humanTakeover) this.hideCursor(sessionId)
+    if (s.humanTakeover) {
+      this.hideCursor(sessionId)
+      this._releaseMouseIfHeld(s).catch(() => {})
+    }
     this.broadcastSessionStates(sessionId)
   }
 
@@ -1538,6 +1557,21 @@ export class BrowserManager {
     return first ? loc.first() : loc
   }
 
+  async _resolvePoint(page, step, timeout, actionLabel) {
+    if (step.selector || step.role || step.text) {
+      const loc = this._resolveLocator(page, step)
+      const b = await loc.boundingBox({ timeout })
+      if (!b) throw new Error(`Visible element not found for ${actionLabel}: ${String(step.text || step.name || step.selector || '(unknown)').slice(0, 24)}`)
+      return { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+    }
+    const px = typeof step.fromX === 'number' ? step.fromX : step.x
+    const py = typeof step.fromY === 'number' ? step.fromY : step.y
+    if (typeof px === 'number' && Number.isFinite(px) && typeof py === 'number' && Number.isFinite(py)) {
+      return { x: px, y: py }
+    }
+    throw new Error(`Step "${actionLabel}" requires selector/role/text or numeric coordinates`)
+  }
+
   async act(sessionId, steps = []) {
     if (!Array.isArray(steps) || steps.length === 0) {
       throw new Error('steps must be a non-empty array')
@@ -1546,14 +1580,17 @@ export class BrowserManager {
       const page = await this.ensureStarted(sessionId)
       const results = []
       const glideMs = steps.length >= 3 ? 90 : 220
-      for (let i = 0; i < steps.length; i++) {
-        const step = steps[i] || {}
-        const action = String(step.action || '').trim()
-        const defaultTimeout = action === 'wait' ? 4500 : 1000
-        const timeout = clampInt(step.timeoutMs, 300, 30000, defaultTimeout)
-        const t0 = Date.now()
-        try {
-          const targetDesc = String(step.text || step.name || step.selector || '').slice(0, 24)
+      let completedNormally = false
+      let autoReleasedMouse = null
+      try {
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i] || {}
+          const action = String(step.action || '').trim()
+          const defaultTimeout = action === 'wait' ? 4500 : 1000
+          const timeout = clampInt(step.timeoutMs, 300, 30000, defaultTimeout)
+          const t0 = Date.now()
+          try {
+            const targetDesc = String(step.text || step.name || step.selector || '').slice(0, 24)
           if (action === 'click') {
             if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
               await this.emitCursor(sessionId, step.x, step.y, 'browser_act · 点击坐标', true, glideMs, 'pointer')
@@ -1617,6 +1654,90 @@ export class BrowserManager {
               await loc.hover({ timeout })
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
+          } else if (action === 'mousedown') {
+            const btn = (step.button === 'right' || step.button === 'middle') ? step.button : 'left'
+            const pt = await this._resolvePoint(page, step, timeout, 'mousedown')
+            await this.emitCursor(sessionId, pt.x, pt.y, targetDesc ? `browser_act · 按住 ${targetDesc}` : 'browser_act · 按住鼠标', true, glideMs, 'pointer')
+            await page.mouse.move(pt.x, pt.y)
+            await page.mouse.down({ button: btn })
+            s._mouseDownButton = btn
+            s._mouseKeepPressed = !!step.keepPressed
+            results.push({ index: i, action, ok: true, button: btn, x: Math.round(pt.x), y: Math.round(pt.y), ms: Date.now() - t0 })
+          } else if (action === 'mousemove') {
+            let tx, ty
+            if (step.selector || step.role || step.text) {
+              const pt = await this._resolvePoint(page, step, timeout, 'mousemove')
+              tx = pt.x
+              ty = pt.y
+            } else {
+              const absX = typeof step.toX === 'number' ? step.toX : step.x
+              const absY = typeof step.toY === 'number' ? step.toY : step.y
+              if (typeof absX === 'number' && Number.isFinite(absX) && typeof absY === 'number' && Number.isFinite(absY)) {
+                tx = absX
+                ty = absY
+              } else if (typeof step.dx === 'number' || typeof step.dy === 'number') {
+                const curX = Number.isFinite(s.aiCursor.x) ? s.aiCursor.x : this.viewport.width * 0.5
+                const curY = Number.isFinite(s.aiCursor.y) ? s.aiCursor.y : this.viewport.height * 0.5
+                tx = curX + (Number(step.dx) || 0)
+                ty = curY + (Number(step.dy) || 0)
+              } else {
+                throw new Error('Step "mousemove" requires selector/role/text, (x, y)/(toX, toY), or (dx, dy)')
+              }
+            }
+            const moveSteps = clampInt(step.steps, 1, 50, 8)
+            await page.mouse.move(tx, ty, { steps: moveSteps })
+            await this.emitCursor(sessionId, tx, ty, s._mouseDownButton ? 'browser_act · 拖动中' : 'browser_act · 移动鼠标', false, 0, 'pointer')
+            results.push({ index: i, action, ok: true, x: Math.round(tx), y: Math.round(ty), ms: Date.now() - t0 })
+          } else if (action === 'mouseup') {
+            const btn = (step.button === 'right' || step.button === 'middle' || step.button === 'left') ? step.button : (s._mouseDownButton || 'left')
+            let tx = typeof step.toX === 'number' ? step.toX : step.x
+            let ty = typeof step.toY === 'number' ? step.toY : step.y
+            if (step.selector || step.role || step.text) {
+              const pt = await this._resolvePoint(page, step, timeout, 'mouseup')
+              tx = pt.x
+              ty = pt.y
+            }
+            if (typeof tx === 'number' && Number.isFinite(tx) && typeof ty === 'number' && Number.isFinite(ty)) {
+              await page.mouse.move(tx, ty)
+              await this.emitCursor(sessionId, tx, ty, 'browser_act · 松开鼠标', false, 0, 'pointer')
+            }
+            await page.mouse.up({ button: btn })
+            s._mouseDownButton = null
+            s._mouseKeepPressed = false
+            results.push({ index: i, action, ok: true, button: btn, ms: Date.now() - t0 })
+          } else if (action === 'drag') {
+            const btn = (step.button === 'right' || step.button === 'middle') ? step.button : 'left'
+            const start = await this._resolvePoint(page, step, timeout, 'drag')
+            let endX, endY
+            if (step.toSelector) {
+              const toLoc = page.locator(step.toSelector).filter({ visible: true }).first()
+              const tb = await toLoc.boundingBox({ timeout })
+              if (!tb) throw new Error(`Visible target element not found for drag: ${String(step.toSelector).slice(0, 24)}`)
+              endX = tb.x + tb.width / 2
+              endY = tb.y + tb.height / 2
+            } else if (typeof step.toX === 'number' && Number.isFinite(step.toX) && typeof step.toY === 'number' && Number.isFinite(step.toY)) {
+              endX = step.toX
+              endY = step.toY
+            } else if (typeof step.dx === 'number' || typeof step.dy === 'number') {
+              endX = start.x + (Number(step.dx) || 0)
+              endY = start.y + (Number(step.dy) || 0)
+            } else {
+              throw new Error('Step "drag" requires toSelector, (toX, toY), or (dx, dy)')
+            }
+            const moveSteps = clampInt(step.steps, 2, 60, 12)
+            await this.emitCursor(sessionId, start.x, start.y, targetDesc ? `browser_act · 拖拽 ${targetDesc}` : 'browser_act · 拖拽起点', true, glideMs, 'pointer')
+            await page.mouse.move(start.x, start.y)
+            await page.mouse.down({ button: btn })
+            s._mouseDownButton = btn
+            s._mouseKeepPressed = false
+            try {
+              await page.mouse.move(endX, endY, { steps: moveSteps })
+            } finally {
+              await page.mouse.up({ button: btn }).catch(() => {})
+              s._mouseDownButton = null
+            }
+            await this.emitCursor(sessionId, endX, endY, 'browser_act · 拖拽完成', false, 0, 'pointer')
+            results.push({ index: i, action, ok: true, from: { x: Math.round(start.x), y: Math.round(start.y) }, to: { x: Math.round(endX), y: Math.round(endY) }, ms: Date.now() - t0 })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
             const dy = Number(step.dy) || 400
@@ -1695,13 +1816,24 @@ export class BrowserManager {
             throw new Error(`browser_act step #${i} (${action}) failed: ${cleanErr}`)
           }
         }
+        }
+        completedNormally = true
+      } finally {
+        if (s._mouseDownButton && (!completedNormally || !s._mouseKeepPressed)) {
+          const released = await this._releaseMouseIfHeld(s, page)
+          if (completedNormally && released) autoReleasedMouse = released
+        }
       }
       this.broadcastSessionStates(sessionId)
-      return {
+      const out = {
         url: page.url(),
         title: await page.title().catch(() => ''),
         results
       }
+      if (autoReleasedMouse) {
+        out.autoReleasedMouse = autoReleasedMouse
+      }
+      return out
     })
   }
 
@@ -1723,6 +1855,7 @@ export class BrowserManager {
 
   async closeSession(sessionId = '__default__') {
     const s = this._getSession(sessionId)
+    await this._releaseMouseIfHeld(s)
     this.hideCursor(sessionId)
     const all = [...s.tabStates]
     for (const ts of all) {

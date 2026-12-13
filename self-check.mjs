@@ -131,10 +131,23 @@ async function run() {
           <option value="opt2">Option Two</option>
         </select>
         <div id="hover-box" style="width:120px;height:40px;background:#ccc" onmouseenter="document.getElementById('out').textContent='hovered'">HoverTarget</div>
+        <div id="split-wrap" style="display:flex;width:400px;height:40px;border:1px solid #999;user-select:none">
+          <div id="pane-left" style="width:150px;background:#eef">Left</div>
+          <div id="splitter" style="width:10px;background:#666;cursor:col-resize"></div>
+          <div id="pane-right" style="flex:1;background:#efe">Right</div>
+        </div>
         <div class="item">Alpha</div>
         <div class="item">Beta</div>
         <div id="out">init</div>
       </div>
+      <script>
+        const sp = document.getElementById('splitter');
+        const pl = document.getElementById('pane-left');
+        let dragging = false, startX = 0, startW = 150;
+        sp.addEventListener('mousedown', (e) => { dragging = true; startX = e.clientX; startW = pl.offsetWidth; });
+        window.addEventListener('mousemove', (e) => { if (dragging) pl.style.width = Math.max(40, startW + (e.clientX - startX)) + 'px'; });
+        window.addEventListener('mouseup', () => { dragging = false; });
+      </script>
     </body></html>`
     await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(testHtml))
     const scopedSnap = await mgr.snapshot('sessionA', { selector: '#panel' })
@@ -159,6 +172,29 @@ async function run() {
     await mgr.act('sessionA', [{ action: 'hover', x: hb.x + hb.width / 2, y: hb.y + hb.height / 2 }])
     outRes = await mgr.act('sessionA', [{ action: 'text', selector: '#out' }])
     assert.equal(outRes.results[0].text, 'hovered')
+
+    // drag splitter right by dx=120
+    const leftBefore = (await mgr.act('sessionA', [{ action: 'box', selector: '#pane-left' }])).results[0].box.width
+    const dragRes = await mgr.act('sessionA', [{ action: 'drag', selector: '#splitter', dx: 120, steps: 10 }])
+    assert.equal(dragRes.results[0].ok, true)
+    const leftAfterDrag = (await mgr.act('sessionA', [{ action: 'box', selector: '#pane-left' }])).results[0].box.width
+    assert.ok(leftAfterDrag >= leftBefore + 100, `Drag should widen #pane-left: ${leftBefore} -> ${leftAfterDrag}`)
+
+    // mousedown -> mousemove -> wait -> mouseup
+    const splitMoveRes = await mgr.act('sessionA', [
+      { action: 'mousedown', selector: '#splitter' },
+      { action: 'mousemove', dx: -60, steps: 6 },
+      { action: 'wait', ms: 30 },
+      { action: 'mouseup' }
+    ])
+    assert.equal(splitMoveRes.results.length, 4)
+    assert.equal(splitMoveRes.autoReleasedMouse, undefined)
+    const leftAfterMove = (await mgr.act('sessionA', [{ action: 'box', selector: '#pane-left' }])).results[0].box.width
+    assert.ok(leftAfterMove < leftAfterDrag - 40, `mousedown+mousemove+mouseup should shrink #pane-left: ${leftAfterDrag} -> ${leftAfterMove}`)
+
+    // unclosed mousedown must auto-release on act() exit
+    const autoRelRes = await mgr.act('sessionA', [{ action: 'mousedown', selector: '#splitter' }])
+    assert.equal(autoRelRes.autoReleasedMouse, 'left', 'Unclosed mousedown must auto-release on act() completion')
 
     // text all: true (matched & empty)
     const allTexts = await mgr.act('sessionA', [

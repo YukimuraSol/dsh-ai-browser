@@ -378,18 +378,18 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_act',
-    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, select, press, hover, scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt).',
+    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, select, press, hover, drag (drag splitter/slider from selector or fromX/fromY to toSelector, toX/toY, or dx/dy), mousedown, mousemove, mouseup (any unclosed mousedown auto-releases when browser_act returns unless keepPressed: true), scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt).',
     timeoutMs: 60000,
     parameters: {
       steps: {
         type: 'array',
         required: true,
-        description: 'Ordered list of step objects, e.g. [{action:"click", selector:"#btn"}, {action:"wait", ms:300}, {action:"box", selector:".card"}].',
+        description: 'Ordered list of step objects, e.g. [{action:"click", selector:"#btn"}, {action:"drag", selector:".resizer", dx:120}, {action:"text", selector:".card"}].',
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { type: 'string', required: true, description: 'click | fill | select | press | hover | scroll | wait | box | text | dialog' },
+            action: { type: 'string', required: true, description: 'click | fill | select | press | hover | drag | mousedown | mousemove | mouseup | scroll | wait | box | text | dialog' },
             selector: { type: 'string', description: 'CSS or Playwright selector (supports :has(), :text-is(); can be combined with text/exact to filter by text; also works with action="scroll" for a nested container).' },
             role: { type: 'string', description: 'ARIA role for getByRole.' },
             name: { type: 'string', description: 'Accessible name paired with role.' },
@@ -401,13 +401,21 @@ export function apply(ctx, config = {}) {
             all: { type: 'boolean', description: 'For action="text": true to return texts[] of all matching visible elements (returns [] immediately if none match).' },
             maxChars: { type: 'number', description: 'For action="text": max characters per item (default 1500, max 8000).' },
             key: { type: 'string', description: 'Key name for press (e.g. Enter, Escape).' },
-            dx: { type: 'number', description: 'Horizontal scroll delta for scroll.' },
-            dy: { type: 'number', description: 'Vertical scroll delta for scroll.' },
+            dx: { type: 'number', description: 'Horizontal delta for scroll, drag, or mousemove.' },
+            dy: { type: 'number', description: 'Vertical delta for scroll, drag, or mousemove.' },
             ms: { type: 'number', description: 'Delay milliseconds for wait (omit when waiting on selector/role/text).' },
             accept: { type: 'boolean', description: 'For action="dialog": true to accept/OK (default), false to dismiss/Cancel.' },
             promptText: { type: 'string', description: 'For action="dialog": text to enter into a prompt() dialog.' },
-            x: { type: 'number', description: 'Optional viewport X coordinate for click or hover.' },
-            y: { type: 'number', description: 'Optional viewport Y coordinate for click or hover.' },
+            button: { type: 'string', description: 'Mouse button for mousedown/mouseup/drag: "left" (default) | "right" | "middle".' },
+            keepPressed: { type: 'boolean', description: 'For action="mousedown": true to keep button held across browser_act calls (default false: auto-releases at end of browser_act).' },
+            fromX: { type: 'number', description: 'Start X coordinate for drag.' },
+            fromY: { type: 'number', description: 'Start Y coordinate for drag.' },
+            toX: { type: 'number', description: 'Target X coordinate for drag, mousemove, or mouseup.' },
+            toY: { type: 'number', description: 'Target Y coordinate for drag, mousemove, or mouseup.' },
+            toSelector: { type: 'string', description: 'Target element selector for action="drag".' },
+            steps: { type: 'number', description: 'Interpolation step count for drag (default 12) or mousemove (default 8).' },
+            x: { type: 'number', description: 'Optional viewport X coordinate for click, hover, mousedown, mousemove, mouseup, or drag.' },
+            y: { type: 'number', description: 'Optional viewport Y coordinate for click, hover, mousedown, mousemove, mouseup, or drag.' },
             timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 1000, or 4500 for action="wait").' },
             stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Only set false for probing optional elements, paired with short timeoutMs.' }
           }
