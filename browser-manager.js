@@ -8,6 +8,12 @@ export const VIEWPORT_PRESETS = {
   mobile: { width: 390, height: 844 }
 }
 
+/**
+ * AI 在没有接管任何标签页时调用 browser_act / browser_snapshot / browser_screenshot
+ * 得到的提示（单状态模型，0.2.0）。不是异常，是一段可直接照做的指引。
+ */
+export const NO_AI_CONTROL_MESSAGE = '当前会话没有由 AI 接管的浏览器标签页（可能已被用户中断控制或关闭）。请先调用 browser_control(action="tab_list") 查看现有标签页，按用户意图使用 browser_control(action="tab_takeover", index=...) 接管目标页，或使用 browser_open 打开新页面。'
+
 function clampInt(n, min, max, fallback) {
   const v = Math.round(Number(n))
   if (!Number.isFinite(v)) return fallback
@@ -80,6 +86,8 @@ export class BrowserManager {
     this.browserSource = null
     this.screencastQuality = clampInt(options.screencastQuality, 25, 95, 75)
     this.maxFps = clampInt(options.maxFps, 1, 30, 15)
+    /** 宿主回调：AI 丢了某个标签页的控制权（用户点中断控制 / 关闭该页）时调用，见 _notifyControlLost。 */
+    this.onControlLost = typeof options.onControlLost === 'function' ? options.onControlLost : null
 
     this.context = null
     this._launchPromise = null
@@ -109,10 +117,13 @@ export class BrowserManager {
         id: sid,
         /** @type {any[]} */
         tabStates: [],
-        activePageId: null,
+        /**
+         * 会话里当前由 AI 接管的标签页 id；null = 没有任何标签页被接管（全部是自由页）。
+         * 同一会话同一时刻最多一个。这是「单状态模型」的唯一状态位。
+         */
+        aiControlledPageId: null,
         aiBusy: false,
         aiAction: '',
-        humanTakeover: false,
         agentRunning: false,
         aiCursor: { visible: false, x: 0, y: 0, label: '', mode: 'thinking', at: 0 },
         _lastPointerAt: 0,
@@ -137,6 +148,7 @@ export class BrowserManager {
       clients: new Set(),
       sidebarOpen: false,
       savedUrl: '',
+      lastTitle: '',
       _suspendTimer: null,
       _startPromise: null
     }
@@ -149,16 +161,15 @@ export class BrowserManager {
     return s.tabStates.find((t) => t.pageId === pageId) || null
   }
 
-  _getActiveTabState(s) {
-    if (s.activePageId) {
-      const found = this._getTabState(s, s.activePageId)
-      if (found) return found
-    }
-    if (s.tabStates.length > 0) {
-      s.activePageId = s.tabStates[0].pageId
-      return s.tabStates[0]
-    }
-    return null
+  /** AI 当前接管的标签页；null 表示没有（此时所有标签页都是自由页）。不改任何状态。 */
+  _getAiControlledTabState(s) {
+    if (!s.aiControlledPageId) return null
+    return this._getTabState(s, s.aiControlledPageId)
+  }
+
+  /** 只读展示用：接管页优先，其次第一个标签页。绝不改 aiControlledPageId。 */
+  _getDisplayTabState(s) {
+    return this._getAiControlledTabState(s) || (s.tabStates.length > 0 ? s.tabStates[0] : null)
   }
 
   _hasVisibleClient(ts) {
@@ -228,7 +239,7 @@ export class BrowserManager {
 
   getState(sessionId = '__default__', pageId = null) {
     const s = this._getSession(sessionId)
-    const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getActiveTabState(s)
+    const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getDisplayTabState(s)
     let url = 'about:blank'
     try {
       if (this._isPageAlive(ts)) {
@@ -242,11 +253,16 @@ export class BrowserManager {
     return {
       sessionId: s.id,
       pageId: ts ? ts.pageId : null,
-      activePageId: s.activePageId,
+      /** 会话里当前由 AI 接管的标签页 id；null = 没有接管页。 */
+      aiControlledPageId: s.aiControlledPageId,
+      /** 兼容旧字段名：语义已对齐到 aiControlledPageId。 */
+      activePageId: s.aiControlledPageId,
+      /** 本条状态所属的这个标签页是否正处于 AI 接管中。 */
+      aiControlled: !!(ts && ts.pageId === s.aiControlledPageId),
       running: this._isPageAlive(ts),
       suspended: !!(ts && ts.savedUrl && !this._isPageAlive(ts)),
       url,
-      title: '',
+      title: ts && ts.lastTitle ? ts.lastTitle : '',
       tabCount: s.tabStates.length,
       activeTabIndex: activeIndex,
       viewportMode: this.viewportMode,
@@ -256,7 +272,6 @@ export class BrowserManager {
       openSidebarCount,
       aiBusy: s.aiBusy,
       aiAction: s.aiAction,
-      humanTakeover: s.humanTakeover,
       agentRunning: s.agentRunning,
       sidebarVisible: ts ? this._hasVisibleClient(ts) : false,
       clients: ts ? ts.clients.size : 0,
@@ -266,7 +281,7 @@ export class BrowserManager {
 
   async getStatus(sessionId = '__default__') {
     const s = this._getSession(sessionId)
-    const activeTs = this._getActiveTabState(s)
+    const activeTs = this._getDisplayTabState(s)
     const st = this.getState(sessionId, activeTs ? activeTs.pageId : null)
     if (this._isPageAlive(activeTs)) {
       st.title = await activeTs.page.title().catch(() => '')
@@ -274,7 +289,8 @@ export class BrowserManager {
     st.tabs = await Promise.all(s.tabStates.map(async (ts, idx) => ({
       index: idx,
       pageId: ts.pageId,
-      active: ts.pageId === s.activePageId,
+      active: ts.pageId === s.aiControlledPageId,
+      aiControlled: ts.pageId === s.aiControlledPageId,
       running: this._isPageAlive(ts),
       url: this._isPageAlive(ts) ? (ts.page.url() || 'about:blank') : (ts.savedUrl || 'about:blank'),
       title: this._isPageAlive(ts) ? await ts.page.title().catch(() => '') : ''
@@ -341,8 +357,7 @@ export class BrowserManager {
     const sid = String(sessionId || '__default__')
     if (!sid || sid === '__default__') return
     const s = this._getSession(sid)
-    const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getActiveTabState(s) || this._newTabState(s, pageId)
-    if (!s.activePageId) s.activePageId = ts.pageId
+    const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getDisplayTabState(s) || this._newTabState(s, pageId)
     if (!ts.sidebarOpen) {
       ts.sidebarOpen = true
       this._scheduleSidebarViewportSync()
@@ -365,12 +380,12 @@ export class BrowserManager {
   async setSidebarClosed(sessionId, pageId, opts = {}) {
     const sid = String(sessionId || '__default__')
     const s = this._getSession(sid)
-    const ts = pageId ? this._getTabState(s, pageId) : this._getActiveTabState(s)
+    const ts = pageId ? this._getTabState(s, pageId) : this._getDisplayTabState(s)
     if (!ts) return
     ts.sidebarOpen = false
     if (opts.forceClose || ts.clients.size === 0) {
       // Explicit tab close (x button): destroy tabState & page immediately so it won't resurrect later
-      await this._closeTabState(s, ts, false)
+      await this._closeTabState(s, ts, false, { fromUser: true })
     } else {
       this._scheduleSuspendCheck(s, ts)
     }
@@ -394,8 +409,8 @@ export class BrowserManager {
 
   async emitCursor(sessionId, x, y, label, ripple = false, glideWait = false, mode = 'pointer') {
     const s = this._getSession(sessionId)
-    if (!s.agentRunning || s.humanTakeover) return
-    const ts = this._getActiveTabState(s)
+    if (!s.agentRunning) return
+    const ts = this._getAiControlledTabState(s)
     if (!ts) return
     const prevX = s.aiCursor.x
     const prevY = s.aiCursor.y
@@ -433,8 +448,8 @@ export class BrowserManager {
 
   emitReasoning(sessionId) {
     const s = this._getSession(sessionId)
-    if (!s.agentRunning || s.aiBusy || s.humanTakeover) return
-    const ts = this._getActiveTabState(s)
+    if (!s.agentRunning || s.aiBusy) return
+    const ts = this._getAiControlledTabState(s)
     if (!this._isPageAlive(ts)) return
     const elapsed = Date.now() - s._lastPointerAt
     if (elapsed < 650) {
@@ -502,7 +517,6 @@ export class BrowserManager {
           || (pageId ? this._newTabState(s, pageId) : this._newTabState(s))
       }
     }
-    if (!s.activePageId) s.activePageId = ts.pageId
     client.pageId = ts.pageId
     ts.clients.add(client)
     if (client.visible) ts.sidebarOpen = true
@@ -690,9 +704,8 @@ export class BrowserManager {
   async ensureStarted(sessionId = '__default__', opts = {}) {
     const s = this._getSession(sessionId)
     const ts = (opts.pageId ? this._getTabState(s, opts.pageId) : null)
-      || this._getActiveTabState(s)
+      || this._getAiControlledTabState(s)
       || this._newTabState(s, opts.pageId)
-    if (!s.activePageId && !opts.fromUi) s.activePageId = ts.pageId
     if (ts._suspendTimer) {
       clearTimeout(ts._suspendTimer)
       ts._suspendTimer = null
@@ -719,11 +732,28 @@ export class BrowserManager {
   }
 
   _setupPageListeners(s, ts, p) {
+    // 标题跟着页面走：标签页标题区要显示真实网页标题。
+    const refreshTitle = () => {
+      if (p !== ts.page) return
+      Promise.resolve(p.title()).then((t) => {
+        const next = String(t || '')
+        if (p === ts.page && ts.lastTitle !== next) {
+          ts.lastTitle = next
+          this.broadcastTabState(s, ts)
+        }
+      }).catch(() => {})
+    }
     p.on('framenavigated', (frame) => {
-      if (p === ts.page && frame === p.mainFrame()) this.broadcastTabState(s, ts)
+      if (p === ts.page && frame === p.mainFrame()) {
+        refreshTitle()
+        this.broadcastTabState(s, ts)
+      }
     })
     p.on('load', () => {
-      if (p === ts.page) this.broadcastTabState(s, ts)
+      if (p === ts.page) {
+        refreshTitle()
+        this.broadcastTabState(s, ts)
+      }
     })
     p.on('popup', async (popupPage) => {
       try {
@@ -731,7 +761,7 @@ export class BrowserManager {
         const childTs = this._newTabState(s)
         childTs.page = popupPage
         childTs.sidebarOpen = true
-        s.activePageId = childTs.pageId
+        s.aiControlledPageId = childTs.pageId
         await this._attachPage(s, childTs, popupPage)
         this.notifyAutoOpen(s.id, childTs.pageId)
       } catch {}
@@ -839,8 +869,18 @@ export class BrowserManager {
     }
   }
 
-  async _closeTabState(s, ts, notifyUi = true) {
+  async _closeTabState(s, ts, notifyUi = true, opts = {}) {
     if (!ts) return
+    const wasControlled = s.aiControlledPageId === ts.pageId
+    // 关闭前先记下标题与地址：用户关闭 AI 接管页时要靠它们写通知文案。
+    let lostTitle = ''
+    let lostUrl = ts.savedUrl || ''
+    try {
+      if (this._isPageAlive(ts)) {
+        lostTitle = await ts.page.title().catch(() => '')
+        lostUrl = ts.page.url() || lostUrl
+      }
+    } catch {}
     if (ts._suspendTimer) {
       clearTimeout(ts._suspendTimer)
       ts._suspendTimer = null
@@ -857,17 +897,36 @@ export class BrowserManager {
     }
     const idx = s.tabStates.indexOf(ts)
     if (idx !== -1) s.tabStates.splice(idx, 1)
-    if (s.activePageId === ts.pageId) {
-      s.activePageId = s.tabStates.length > 0 ? s.tabStates[Math.max(0, idx - 1)].pageId : null
-    }
+    // 关闭的正是 AI 接管页：接管权归 null，绝不自动转给相邻标签页。
+    if (wasControlled) s.aiControlledPageId = null
     if (notifyUi) this.notifyCloseTab(s.id, ts.pageId)
+    if (wasControlled && opts && opts.fromUser) {
+      this._notifyControlLost(s, ts.pageId, lostTitle, lostUrl, 'closed')
+    }
     this.broadcastSessionStates(s.id)
     await this._maybeCloseEmptyContext()
   }
 
-  async manageTabs(sessionId, action, index) {
+  /**
+   * 把「AI 丢了某个标签页的控制权」告诉宿主（index.js 负责注入上下文）。
+   * reason: 'revoked' 用户点了中断控制 / 'closed' 用户关闭了该标签页。
+   */
+  _notifyControlLost(s, pageId, title, url, reason) {
+    if (typeof this.onControlLost !== 'function') return
+    try {
+      this.onControlLost({
+        sessionId: s.id,
+        pageId,
+        title: String(title || ''),
+        url: String(url || ''),
+        running: !!s.agentRunning,
+        reason
+      })
+    } catch {}
+  }
+
+  async manageTabs(sessionId, action, index, pageId) {
     const s = this._getSession(sessionId)
-    await this.ensureStarted(sessionId)
     if (action === 'list') {
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_list', false, false, 'pointer')
       return this.getStatus(sessionId)
@@ -876,7 +935,8 @@ export class BrowserManager {
       const ctx = await this._ensureContext()
       const ts = this._newTabState(s)
       ts.sidebarOpen = true
-      s.activePageId = ts.pageId
+      // AI 新开页面：自动接管新页；此前接管着的旧页自动退回自由页。
+      s.aiControlledPageId = ts.pageId
       const np = await ctx.newPage()
       this._claimedPages.add(np)
       ts.page = np
@@ -885,19 +945,27 @@ export class BrowserManager {
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_new', false, false, 'pointer')
       return this.getStatus(sessionId)
     }
-    if (action === 'switch') {
-      const idx = clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
-      const target = s.tabStates[idx]
-      if (!target) throw new Error(`Tab index ${index} not found`)
-      s.activePageId = target.pageId
+    if (action === 'switch' || action === 'takeover') {
+      // 接管一个已有标签页（用户手动开的、或此前被收回的）。index 为 tab_list 的 0-based 索引，也可直接给 pageId。
+      let target = null
+      let idx = -1
+      if (pageId) {
+        target = this._getTabState(s, pageId)
+        idx = target ? s.tabStates.indexOf(target) : -1
+      } else {
+        idx = clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
+        target = s.tabStates[idx]
+      }
+      if (!target) throw new Error(`Tab ${pageId ? ('pageId ' + pageId) : ('index ' + index)} not found`)
+      s.aiControlledPageId = target.pageId
       await this.ensureStarted(sessionId, { pageId: target.pageId })
       this.notifyFocusTab(sessionId, target.pageId)
       this.broadcastSessionStates(sessionId)
-      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · tab_switch #${idx}`, false, false, 'pointer')
+      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, `browser_control · tab_${action} #${idx}`, false, false, 'pointer')
       return this.getStatus(sessionId)
     }
     if (action === 'close') {
-      const idx = index == null ? s.tabStates.findIndex((t) => t.pageId === s.activePageId) : clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
+      const idx = index == null ? s.tabStates.findIndex((t) => t.pageId === s.aiControlledPageId) : clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
       const target = s.tabStates[idx]
       if (!target) throw new Error(`Tab index ${index} not found`)
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
@@ -906,7 +974,7 @@ export class BrowserManager {
         return { closed: true, tabs: [] }
       }
       await this._closeTabState(s, target, true)
-      if (s.activePageId) this.notifyFocusTab(sessionId, s.activePageId)
+      if (s.aiControlledPageId) this.notifyFocusTab(sessionId, s.aiControlledPageId)
       return this.getStatus(sessionId)
     }
     throw new Error(`Unsupported tab action: ${action}`)
@@ -942,7 +1010,7 @@ export class BrowserManager {
 
   async manageControl(sessionId, action, opts = {}) {
     const s = this._getSession(sessionId)
-    const activeTs = this._getActiveTabState(s)
+    const activeTs = this._getDisplayTabState(s)
     const act = String(action || '').trim()
     if (act === 'close') {
       return this.closeSession(sessionId)
@@ -965,11 +1033,13 @@ export class BrowserManager {
       new: 'new',
       tab_switch: 'switch',
       switch: 'switch',
+      tab_takeover: 'takeover',
+      takeover: 'takeover',
       tab_close: 'close',
       close_tab: 'close'
     }
     if (tabMap[act]) {
-      return this.manageTabs(sessionId, tabMap[act], opts.index)
+      return this.manageTabs(sessionId, tabMap[act], opts.index, opts.pageId)
     }
     throw new Error(`Unsupported control action: ${action}`)
   }
@@ -979,7 +1049,7 @@ export class BrowserManager {
     if (!btn) return null
     s._mouseDownButton = null
     s._mouseKeepPressed = false
-    const ts = this._getActiveTabState(s)
+    const ts = this._getAiControlledTabState(s)
     const p = pageOverride || (this._isPageAlive(ts) ? ts.page : null)
     if (p && !p.isClosed()) {
       await p.mouse.up({ button: btn }).catch(() => {})
@@ -987,21 +1057,41 @@ export class BrowserManager {
     return btn
   }
 
-  setTakeover(sessionId, flag) {
+  /**
+   * 用户收回 AI 对某个标签页的控制权（点「中断控制」）。
+   * 只有点中的正是当前 AI 接管的标签页时才生效；别的标签页本来就是自由页。
+   */
+  async revokeControl(sessionId, pageId) {
     const s = this._getSession(sessionId)
-    s.humanTakeover = !!flag
-    if (s.humanTakeover) {
-      this.hideCursor(sessionId)
-      this._releaseMouseIfHeld(s).catch(() => {})
+    const ts = pageId ? this._getTabState(s, pageId) : this._getAiControlledTabState(s)
+    if (!ts || s.aiControlledPageId !== ts.pageId) {
+      this.broadcastSessionStates(sessionId)
+      return { revoked: false, aiControlledPageId: s.aiControlledPageId }
     }
+    let title = ''
+    let url = ts.savedUrl || ''
+    try {
+      if (this._isPageAlive(ts)) {
+        title = await ts.page.title().catch(() => '')
+        url = ts.page.url() || url
+      }
+    } catch {}
+    s.aiControlledPageId = null
+    this.hideCursor(sessionId)
+    await this._releaseMouseIfHeld(s, this._isPageAlive(ts) ? ts.page : null).catch(() => {})
     this.broadcastSessionStates(sessionId)
+    this._notifyControlLost(s, ts.pageId, title, url, 'revoked')
+    return { revoked: true, aiControlledPageId: null }
   }
 
   async handleInput(sessionId, pageId, msg) {
     const s = this._getSession(sessionId)
-    if (!s.humanTakeover) return
+    // 人能不能操作这个标签页：只有「不是 AI 接管中的那一页」才直接可操作。
+    const targetTs = this._getTabState(s, pageId)
+    if (!targetTs) return
+    if (s.aiControlledPageId === targetTs.pageId) return
     const page = await this.ensureStarted(sessionId, { pageId, fromUi: true })
-    const ts = this._getTabState(s, pageId) || this._getActiveTabState(s)
+    const ts = this._getTabState(s, pageId) || targetTs
     if (!ts || !ts.cdp || page.isClosed()) return
     const kind = msg.kind
     try {
@@ -1050,7 +1140,7 @@ export class BrowserManager {
 
   async handlePick(sessionId, pageId, msg) {
     const s = this._getSession(sessionId)
-    const ts = this._getTabState(s, pageId) || this._getActiveTabState(s)
+    const ts = this._getTabState(s, pageId) || this._getAiControlledTabState(s)
     if (!this._isPageAlive(ts)) return null
     const page = ts.page
     const action = String((msg && msg.action) || '').trim()
@@ -1240,9 +1330,6 @@ export class BrowserManager {
 
   async _withAiLock(sessionId, label, fn) {
     const s = this._getSession(sessionId)
-    if (s.humanTakeover) {
-      throw new Error('Browser is currently in manual human takeover mode. Ask the user to release takeover before continuing.')
-    }
     s.aiBusy = true
     s.aiAction = label
     this.broadcastSessionStates(sessionId)
@@ -1274,9 +1361,12 @@ export class BrowserManager {
           await this.setViewportMode('custom', opts.viewport)
         }
       }
-      const existingTs = (opts.pageId ? this._getTabState(s, opts.pageId) : null) || this._getActiveTabState(s) || this._newTabState(s, opts.pageId)
-      if (!s.activePageId && !opts.fromUi) s.activePageId = existingTs.pageId
+      const existingTs = (opts.pageId ? this._getTabState(s, opts.pageId) : null)
+        || this._getAiControlledTabState(s)
+        || this._newTabState(s, opts.pageId)
       if (!opts.fromUi) {
+        // AI 开页：自动接管这一页（此前接管着的旧页自动退回自由页）。
+        s.aiControlledPageId = existingTs.pageId
         existingTs.sidebarOpen = true
       }
       const page = await this.ensureStarted(sessionId, {
@@ -1375,12 +1465,15 @@ export class BrowserManager {
     if (action === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'forward') await page.goForward({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
-    const ts = this._getTabState(s, pageId) || this._getActiveTabState(s)
+    const ts = this._getTabState(s, pageId)
     if (ts) this.broadcastTabState(s, ts)
     return { url: page.url(), title: await page.title().catch(() => '') }
   }
 
   async snapshot(sessionId, opts = {}) {
+    if (!this._getAiControlledTabState(this._getSession(sessionId))) {
+      return { ok: false, message: NO_AI_CONTROL_MESSAGE }
+    }
     return this._withAiLock(sessionId, 'snapshot', async (s) => {
       const page = await this.ensureStarted(sessionId)
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_snapshot · 读取页面', false, false, 'pointer')
@@ -1575,6 +1668,9 @@ export class BrowserManager {
   async act(sessionId, steps = []) {
     if (!Array.isArray(steps) || steps.length === 0) {
       throw new Error('steps must be a non-empty array')
+    }
+    if (!this._getAiControlledTabState(this._getSession(sessionId))) {
+      return { ok: false, message: NO_AI_CONTROL_MESSAGE }
     }
     return this._withAiLock(sessionId, `act (${steps.length} steps)`, async (s) => {
       const page = await this.ensureStarted(sessionId)
@@ -1847,6 +1943,9 @@ export class BrowserManager {
   }
 
   async screenshot(sessionId, opts = {}) {
+    if (!this._getAiControlledTabState(this._getSession(sessionId))) {
+      return { ok: false, message: NO_AI_CONTROL_MESSAGE }
+    }
     return this._withAiLock(sessionId, 'screenshot', async (s) => {
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_screenshot · 截图', false, false, 'pointer')
       return this._capturePng(sessionId, !!opts.fullPage, opts.path)
@@ -1861,7 +1960,7 @@ export class BrowserManager {
     for (const ts of all) {
       await this._closeTabState(s, ts, true)
     }
-    s.activePageId = null
+    s.aiControlledPageId = null
     this.broadcastSessionStates(sessionId)
     await this._maybeCloseEmptyContext()
     return { closed: true, sessionId: s.id }

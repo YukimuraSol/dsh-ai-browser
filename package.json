@@ -1,8 +1,8 @@
 {
   "name": "dsh-ai-browser",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Playwright/CDP real browser sidebar tab for DSH web with live screencast, manual takeover, dual viewport modes, and PTC-friendly batch Locator tools.",
+  "description": "Playwright/CDP real browser sidebar tab for DSH web with live screencast, tab-level AI control (one aiControlledPageId per session; every other tab is a free page the user operates directly), dual viewport modes, and PTC-friendly batch Locator tools.",
   "license": "MIT",
   "main": "./index.js",
   "exports": {
@@ -40,6 +40,7 @@
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-host-webserver": "^0.2.2-rc.2 || ^0.3.0-rc.1",
     "@deepseek-ai/dsh-tools": "^0.2.2-rc.2 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.2.2-rc.2 || ^0.3.0-rc.1",
     "dsh-better-sidebar": ">=0.32.0 <0.35.0",
     "react": "^18.2.0"
   },

@@ -9,6 +9,7 @@ import { basename, join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { WebSocketServer } from 'ws'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { BrowserManager } from './browser-manager.js'
 import { isLocalOrigin } from './origin-policy.js'
 import { UiBlockCaptureBridge } from './ui-block-capture-bridge.js'
@@ -29,6 +30,35 @@ function sessionIdOf(agent) {
   return '__default__'
 }
 
+/**
+ * 这个 agent 是不是子代理（0.2.0）。与 dsh-cursor-modes 的 subagent-scope 同口径：
+ * header.origin === 'subagent' 或 delegationDepth > 0。子代理不接收标签页控制权通知。
+ */
+function isSubagentAgent(agent) {
+  const header = agent && agent.session && agent.session.header
+  if (!header) return false
+  if (header.origin === 'subagent') return true
+  return typeof header.delegationDepth === 'number' && header.delegationDepth > 0
+}
+
+/**
+ * 标签页控制权被用户收回 / 该页被用户关闭时的上下文通知文案（单状态模型，0.2.0）。
+ * 运行中与空闲时各一套措辞：运行中要求立刻停下并汇报，空闲时说明下轮可重新接管。
+ */
+function controlLostText(info) {
+  const title = String(info.title || '').trim()
+  const url = String(info.url || '').trim()
+  const who = `「${title || url || '未命名页面'}」（${url}）`
+  if (info.reason === 'closed') {
+    return info.running
+      ? `[AI 浏览器状态通知] 你当前接管的标签页${who}已被用户关闭。请停止对该页面的后续操作，不要擅自重新打开，根据当前任务向用户确认下一步。`
+      : `[AI 浏览器状态通知] 你上一轮接管的标签页${who}已由用户关闭。如需继续浏览相关内容，请重新使用 browser_open 打开页面。`
+  }
+  return info.running
+    ? `[AI 浏览器状态通知] 你当前接管的标签页${who}已被用户中断控制并收回操作权。请立即暂停对该页面的操作，不要立刻抢回控制权；先向用户说明当前进度，等待用户手动处理完成后再按指示继续。`
+    : `[AI 浏览器状态通知] 你上一轮接管的标签页${who}已由用户在空闲期间收回控制权，当前处于用户自由操作状态。如需继续操作该页面，请先确认用户意图，再通过 browser_control(action="tab_takeover") 重新接管并重新获取页面快照。`
+}
+
 function writeJson(res, status, data) {
   const body = JSON.stringify(data)
   res.writeHead(status, {
@@ -40,6 +70,8 @@ function writeJson(res, status, data) {
 
 export function apply(ctx, config = {}) {
   const dshHome = resolveDshHome()
+  /** sessionId -> 主会话 agent 实例；标签页控制权变化时用它把通知注入上下文。 */
+  const mainAgents = new Map()
   const manager = new BrowserManager({
     executablePath: config.executablePath,
     playwrightPath: config.playwrightPath,
@@ -48,7 +80,20 @@ export function apply(ctx, config = {}) {
     browsersDir: config.browsersDir || join(dshHome, 'ai-browser-browsers'),
     defaultViewportMode: config.defaultViewportMode || 'follow',
     screencastQuality: config.screencastQuality ?? 75,
-    maxFps: config.maxFps ?? 15
+    maxFps: config.maxFps ?? 15,
+    // 用户点「中断控制」或关闭 AI 接管的标签页：agent.inject 把状态通知送进上下文。
+    // running 时它在最近一步边界被认领；idle 时静默排队，绝不唤醒驱动。
+    onControlLost: (info) => {
+      try {
+        const agent = mainAgents.get(info.sessionId)
+        if (!agent || typeof agent.inject !== 'function') return
+        if (isSubagentAgent(agent)) return
+        agent.inject(createUserMessage({
+          content: [{ type: 'text', text: controlLostText(info) }],
+          source: { kind: 'dsh-ai-browser', summary: 'AI 浏览器状态通知' }
+        }))
+      } catch {}
+    }
   })
 
   const captureBridge = new UiBlockCaptureBridge({
@@ -69,6 +114,8 @@ export function apply(ctx, config = {}) {
 
     ctx.on('agent/status', ({ agent, status }) => {
       const sid = sessionIdOf(agent)
+      // 主会话才缓存：子代理不接收标签页控制权通知。
+      if (agent && !isSubagentAgent(agent)) mainAgents.set(sid, agent)
       if (status === 'running') {
         streamPhaseBySession.delete(sid)
         manager.setAgentRunning(sid, true)
@@ -79,6 +126,11 @@ export function apply(ctx, config = {}) {
       }
     }, { global: true })
 
+    ctx.on('agent/disposed', ({ agent }) => {
+      const sid = sessionIdOf(agent)
+      if (mainAgents.get(sid) === agent) mainAgents.delete(sid)
+    }, { global: true })
+
     ctx.on('tools/pre-execute', (exec, next) => {
       const sid = sessionIdOf(exec && exec.agent)
       activeToolsBySession.set(sid, (activeToolsBySession.get(sid) || 0) + 1)
@@ -86,7 +138,7 @@ export function apply(ctx, config = {}) {
       const toolName = exec && exec.name ? String(exec.name) : ''
       if (toolName && !toolName.startsWith('browser_')) {
         const st = manager.getState(sid)
-        if (st.running && st.agentRunning && !st.humanTakeover) {
+        if (st.running && st.agentRunning && st.aiControlled) {
           manager.emitCursor(sid, st.viewport.width * 0.5, 90, `调用 ${toolName}`, false, false, 'pointer').catch(() => {})
         }
       }
@@ -105,7 +157,7 @@ export function apply(ctx, config = {}) {
       const sid = sessionIdOf(agent)
       if ((activeToolsBySession.get(sid) || 0) > 0) return
       const st = manager.getState(sid)
-      if (!st.running || !st.agentRunning || st.aiBusy || st.humanTakeover) return
+      if (!st.running || !st.agentRunning || st.aiBusy || !st.aiControlled) return
 
       const chunk = frame.chunk
       const ctype = chunk.type
@@ -209,8 +261,13 @@ export function apply(ctx, config = {}) {
               await manager.navigateNav(sid, boundPageId, msg.action)
             } else if (msg.type === 'viewport') {
               await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height }, { initOnly: !!msg.initOnly, client })
+            } else if (msg.type === 'revoke-control') {
+              // 用户点了「中断控制」：只对当前 AI 接管的那一页生效。
+              await manager.revokeControl(sid, boundPageId)
             } else if (msg.type === 'takeover') {
-              manager.setTakeover(sid, !!msg.enabled)
+              // 兼容旧客户端：takeover(enabled:false) 等价于 revoke-control。
+              // enabled:true（旧的「交还 AI」）在单状态模型里不存在对应动作，忽略。
+              if (msg.enabled === false) await manager.revokeControl(sid, boundPageId)
             } else if (msg.type === 'input') {
               await manager.handleInput(sid, boundPageId, msg)
             } else if (msg.type === 'pick') {
@@ -221,9 +278,7 @@ export function apply(ctx, config = {}) {
             }
           } catch (err) {
             const rawMsg = err && err.message ? err.message : String(err)
-            if (!/manual human takeover mode/i.test(rawMsg)) {
-              client.send({ type: 'error', message: rawMsg.replace(/\x1b\[[0-9;]*m/g, '') })
-            }
+            client.send({ type: 'error', message: rawMsg.replace(/\x1b\[[0-9;]*m/g, '') })
           }
         })
 
@@ -302,7 +357,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_status',
-    description: 'Check whether the built-in DSH AI browser has active tabs for this session, its current URL, title, global viewport mode/size, open tabs of this session, and whether human takeover mode is active (does not launch the browser if closed).',
+    description: 'Check whether the built-in DSH AI browser has active tabs for this session, its current URL, title, global viewport mode/size, the open tabs of this session (each with aiControlled: whether that tab is currently AI-controlled), and aiControlledPageId: the one tab AI controls (null = every tab is a free page the user operates directly). Does not launch the browser if closed.',
     timeoutMs: 10000,
     parameters: {},
     output: jsonOutput,
@@ -313,14 +368,15 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_control',
-    description: 'Manage DSH AI browser global viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — default is "follow"; switch to "desktop" or "mobile" only when specifically needed; all 3 modes remain switchable even when all sidebars are closed, and "follow" degrades to 1440x900 when no sidebar is open), manage this session\'s tabs ("tab_list" | "tab_switch" | "tab_new" | "tab_close"), or close this session\'s browser tabs ("close").',
+    description: 'Manage DSH AI browser global viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — default is "follow"; switch to "desktop" or "mobile" only when specifically needed; all 3 modes remain switchable even when all sidebars are closed, and "follow" degrades to 1440x900 when no sidebar is open), manage this session\'s tabs ("tab_list" | "tab_switch" | "tab_takeover" | "tab_new" | "tab_close"), or close this session\'s browser tabs ("close"). Only one tab per session can be AI-controlled at a time: browser_open and tab_new take over the page they open; tab_switch and tab_takeover point AI control at an existing tab (including one the user opened or one the user took back); the previously controlled tab becomes a free page. When no tab is AI-controlled, every tab is a free page the user operates directly — take one over with tab_takeover before browser_act / browser_snapshot / browser_screenshot.',
     timeoutMs: 15000,
     parameters: {
-      action: { type: 'string', required: true, description: 'viewport | tab_list | tab_switch | tab_new | tab_close | close' },
+      action: { type: 'string', required: true, description: 'viewport | tab_list | tab_switch | tab_takeover | tab_new | tab_close | close' },
       viewport: { type: 'string', description: 'For action="viewport": "follow" | "desktop" | "mobile".' },
       width: { type: 'number', description: 'Optional custom viewport width (paired with height for action="viewport").' },
       height: { type: 'number', description: 'Optional custom viewport height (paired with width for action="viewport").' },
-      index: { type: 'number', description: '0-based tab index for "tab_switch" or "tab_close".' }
+      index: { type: 'number', description: '0-based tab index for "tab_switch", "tab_takeover" or "tab_close".' },
+      pageId: { type: 'string', description: 'Optional tab pageId (from tab_list) for "tab_switch" or "tab_takeover"; takes precedence over index.' }
     },
     output: jsonOutput,
     execute: async (args, exec) => {
@@ -328,14 +384,15 @@ export function apply(ctx, config = {}) {
         viewport: args.viewport,
         width: args.width,
         height: args.height,
-        index: args.index
+        index: args.index,
+        pageId: args.pageId
       }))
     }
   }))
 
   ctx.tools.register(defineTool({
     name: 'browser_open',
-    description: 'Open or navigate this session\'s tab in the built-in DSH AI browser to a URL (automatically opens the AI browser sidebar for this session). Default viewport is "follow" — omit viewport unless you specifically need "desktop" (1440x900) or "mobile" (390x844).',
+    description: 'Open or navigate this session\'s AI-controlled tab in the built-in DSH AI browser to a URL (automatically opens the AI browser sidebar for this session). The page it opens or navigates becomes the session\'s AI-controlled tab (if another tab was AI-controlled, it returns to being a free page); when no tab is AI-controlled, a new tab is opened and taken over — a tab the user opened is never hijacked. Default viewport is "follow" — omit viewport unless you specifically need "desktop" (1440x900) or "mobile" (390x844).',
     timeoutMs: 30000,
     parameters: {
       url: { type: 'string', required: true, description: 'Target URL to open.' },

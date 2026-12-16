@@ -66,7 +66,9 @@ async function run() {
     await import('./ws-url-guard.mjs')
 
     console.log('1. Opening live page in sessionA + auto-open push...')
-    const openedA = await mgr.open('sessionA', 'http://starfallmiracle.top:8765/', { viewport: 'desktop' })
+    // 单状态模型（0.2.0）：browser_open 不抢用户已经开着的自由页，只接管它自己这一页；
+    // 这里 clientA 绑定的是 pageIdA1，所以显式指名，等价于用户点开的就是 AI 要操作的那一页。
+    const openedA = await mgr.open('sessionA', 'http://starfallmiracle.top:8765/', { viewport: 'desktop', pageId: pageIdA1 })
     assert.equal(openedA.viewport.width, 1440)
     assert.equal(openedA.viewport.height, 900)
     assert.equal(autoOpenCount, 1, 'auto-open should be pushed for sessionA')
@@ -81,7 +83,7 @@ async function run() {
     console.log('   OK screencast frames received:', framesA)
 
     console.log('3. Testing per-session tab isolation & multi-tab focus/close events...')
-    await mgr.open('sessionB', 'about:blank')
+    await mgr.open('sessionB', 'about:blank', { pageId: pageIdB1 })
     const stA = await mgr.getStatus('sessionA')
     const stB = await mgr.getStatus('sessionB')
     assert.equal(stA.tabs.length, 1)
@@ -263,7 +265,8 @@ async function run() {
     // Re-open L1 -> restores 820x700
     mgr.addClient('sessionA', null, clientA)
     mgr.setClientVisible('sessionA', clientA, true)
-    await mgr.open('sessionA', 'http://starfallmiracle.top:8765/')
+    // 单状态模型：接管权已被上一步关闭 p1 清成 null，browser_open 会另开新页；这里直接指名 clientA 的那一页。
+    await mgr.open('sessionA', 'http://starfallmiracle.top:8765/', { pageId: clientA.pageId })
     await new Promise((r) => setTimeout(r, 40))
     assert.equal(mgr.viewport.width, 820)
     assert.equal(mgr.viewport.height, 700)
@@ -283,14 +286,74 @@ async function run() {
     assert.equal(cursorsA[cursorsA.length - 1].visible, false)
     console.log('   OK session-scoped cursor & reasoning gate verified')
 
-    console.log('7. Testing screenshot, takeover lock, idle suspend/resume, and per-session close...')
+    console.log('7. Testing screenshot, tab-level AI control (single-state), idle suspend/resume, and per-session close...')
     const shot = await mgr.screenshot('sessionA')
     assert.ok(existsSync(shot.path))
-    mgr.setTakeover('sessionA', true)
-    let blocked = false
-    try { await mgr.snapshot('sessionA') } catch (err) { blocked = /takeover/i.test(err.message) }
-    assert.ok(blocked)
-    mgr.setTakeover('sessionA', false)
+
+    // --- 单状态模型（0.2.0）：会话里只有 aiControlledPageId 一个状态位 ---
+    const st7 = await mgr.getStatus('sessionA')
+    assert.ok(st7.aiControlledPageId, 'the AI-opened tab is the AI-controlled one')
+    assert.equal(st7.aiControlledPageId, clientA.pageId, 'aiControlledPageId names that tab')
+    assert.equal(st7.aiControlled, true, 'the controlled tab reports aiControlled: true')
+    assert.equal(st7.tabs.filter((t) => t.aiControlled).length, 1, 'at most one tab is AI-controlled at a time')
+
+    // 用户点「中断控制」：aiControlledPageId -> null，并回调宿主（通知文案由 index.js 组装）
+    const lost = []
+    mgr.onControlLost = (info) => lost.push(info)
+    const rev = await mgr.revokeControl('sessionA', clientA.pageId)
+    assert.equal(rev.revoked, true, 'revoke-control on the controlled tab is accepted')
+    assert.equal(mgr.getState('sessionA').aiControlledPageId, null, 'revoke-control clears aiControlledPageId')
+    assert.equal(lost.length, 1, 'the host is told exactly once')
+    assert.equal(lost[0].reason, 'revoked')
+    assert.equal(lost[0].pageId, clientA.pageId)
+    assert.equal(lost[0].running, false, 'idle at the time of the revoke')
+    assert.ok(lost[0].url.includes('starfallmiracle.top'), 'the callback carries the page url')
+
+    // 没有接管页时：act / snapshot / screenshot 返回清晰指引（不是异常）；browser_open 仍可开新页并接管
+    const noCtrlSnap = await mgr.snapshot('sessionA')
+    assert.equal(noCtrlSnap.ok, false, 'snapshot without an AI-controlled tab returns a hint, not a throw')
+    assert.ok(noCtrlSnap.message.includes('tab_takeover'), 'the hint points at tab_takeover')
+    const noCtrlAct = await mgr.act('sessionA', [{ action: 'box', selector: 'body' }])
+    assert.equal(noCtrlAct.ok, false, 'act without an AI-controlled tab returns the same hint')
+    const noCtrlShot = await mgr.screenshot('sessionA')
+    assert.equal(noCtrlShot.ok, false, 'screenshot without an AI-controlled tab returns the same hint')
+    await mgr.open('sessionA', 'about:blank')
+    const reopened = await mgr.getStatus('sessionA')
+    assert.ok(reopened.aiControlledPageId, 'browser_open with no controlled tab opens a page and takes it over')
+    assert.notEqual(reopened.aiControlledPageId, clientA.pageId, 'it opens a NEW tab instead of hijacking a user tab')
+    assert.equal(reopened.aiControlled, true)
+
+    // 自由页（用户开的页）人直接能输入；接管页上人的输入被挡
+    const imeHtml = '<!doctype html><html><body><input id="ime-in" autofocus style="width:200px;height:30px"></body></html>'
+    const uiOpenRes = await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(imeHtml), { fromUi: true, pageId: clientA.pageId })
+    assert.ok(uiOpenRes.url.startsWith('data:text/html'), 'UI open (fromUi: true) must succeed')
+    await mgr.handleInput('sessionA', clientA.pageId, { kind: 'insertText', text: '你好世界' })
+    // AI 接管这个现成标签页：tab_takeover 指向它，不新开页
+    const beforeTakeover = await mgr.getStatus('sessionA')
+    const idxA = beforeTakeover.tabs.findIndex((t) => t.pageId === clientA.pageId)
+    const takeoverSt = await mgr.manageControl('sessionA', 'tab_takeover', { index: idxA })
+    assert.equal(takeoverSt.aiControlledPageId, clientA.pageId, 'tab_takeover points AI control at an existing tab')
+    assert.equal(takeoverSt.tabs.length, beforeTakeover.tabs.length, 'tab_takeover opens no new tab')
+    assert.equal(takeoverSt.tabs.filter((t) => t.aiControlled).length, 1, 'still exactly one AI-controlled tab')
+    // 接管页锁住人的输入：这段文字不该落进输入框
+    await mgr.handleInput('sessionA', clientA.pageId, { kind: 'insertText', text: 'BLOCKED' })
+    const imeVal = await mgr.act('sessionA', [{ action: 'text', selector: '#ime-in' }])
+    assert.equal(imeVal.results[0].text, '你好世界', 'IME insertText types into a free page and is blocked while AI controls it')
+
+    const resolvedBrowser = await mgr.resolveBrowserLaunch({ allowInstall: false })
+    assert.ok(resolvedBrowser && resolvedBrowser.executablePath && existsSync(resolvedBrowser.executablePath), 'resolveBrowserLaunch must auto-detect a browser')
+    // Verify resolveBrowserLaunch does not leak PLAYWRIGHT_BROWSERS_PATH globally
+    const beforeEnv = process.env.PLAYWRIGHT_BROWSERS_PATH
+    await mgr.resolveBrowserLaunch({ allowInstall: false })
+    assert.equal(process.env.PLAYWRIGHT_BROWSERS_PATH, beforeEnv, 'resolveBrowserLaunch must not mutate global PLAYWRIGHT_BROWSERS_PATH')
+
+    // Verify handleInput swallows transient CDP errors without throwing (on a free page)
+    await mgr.revokeControl('sessionA', clientA.pageId)
+    const tsA = mgr._getTabState(mgr._getSession('sessionA'), clientA.pageId)
+    const realCdp = tsA.cdp
+    tsA.cdp = { send: async () => { throw new Error('Protocol error (Input.dispatchMouseEvent): Internal error') } }
+    await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mouseMoved', x: 10, y: 10 })
+    tsA.cdp = realCdp
 
     // Idle suspend: !agentRunning && !visible -> suspends page while preserving savedUrl
     mgr.setClientVisible('sessionA', clientA, false)
@@ -298,39 +361,12 @@ async function run() {
     const suspSt = mgr.getState('sessionA', clientA.pageId)
     assert.equal(suspSt.running, false)
     assert.equal(suspSt.suspended, true)
-    assert.ok(suspSt.url.includes('starfallmiracle.top'))
+    assert.ok(suspSt.url.startsWith('data:text/html'), 'suspend keeps the saved url')
     // Resume on demand -> reloads savedUrl
     await mgr.ensureStarted('sessionA', { pageId: clientA.pageId })
-    assert.ok((await mgr.getStatus('sessionA')).url.includes('starfallmiracle.top'))
+    assert.ok((await mgr.getState('sessionA', clientA.pageId)).url.startsWith('data:text/html'), 'resume reloads the saved url')
     mgr.setClientVisible('sessionA', clientA, true)
-
-    // AI open is blocked in takeover, while user UI open (fromUi: true) & IME insertText succeed
-    mgr.setTakeover('sessionA', true)
-    let aiOpenBlocked = false
-    try { await mgr.open('sessionA', 'about:blank') } catch (err) { aiOpenBlocked = /takeover/i.test(err.message) }
-    assert.ok(aiOpenBlocked, 'AI open should remain blocked during takeover')
-    const imeHtml = '<!doctype html><html><body><input id="ime-in" autofocus style="width:200px;height:30px"></body></html>'
-    const uiOpenRes = await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(imeHtml), { fromUi: true })
-    assert.ok(uiOpenRes.url.startsWith('data:text/html'), 'UI open (fromUi: true) must succeed during takeover')
-    await mgr.handleInput('sessionA', clientA.pageId, { kind: 'insertText', text: '你好世界' })
-    mgr.setTakeover('sessionA', false)
-    const imeVal = await mgr.act('sessionA', [{ action: 'text', selector: '#ime-in' }])
-    assert.equal(imeVal.results[0].text, '你好世界', 'IME insertText must type Chinese characters into input')
-    const resolvedBrowser = await mgr.resolveBrowserLaunch({ allowInstall: false })
-    assert.ok(resolvedBrowser && resolvedBrowser.executablePath && existsSync(resolvedBrowser.executablePath), 'resolveBrowserLaunch must auto-detect a browser')
-    // Verify resolveBrowserLaunch does not leak PLAYWRIGHT_BROWSERS_PATH globally
-    const beforeEnv = process.env.PLAYWRIGHT_BROWSERS_PATH
-    await mgr.resolveBrowserLaunch({ allowInstall: false })
-    assert.equal(process.env.PLAYWRIGHT_BROWSERS_PATH, beforeEnv, 'resolveBrowserLaunch must not mutate global PLAYWRIGHT_BROWSERS_PATH')
-    // Verify handleInput swallows transient CDP errors without throwing
-    mgr.setTakeover('sessionA', true)
-    const tsA = mgr._getActiveTabState(mgr._getSession('sessionA'))
-    const realCdp = tsA.cdp
-    tsA.cdp = { send: async () => { throw new Error('Protocol error (Input.dispatchMouseEvent): Internal error') } }
-    await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mouseMoved', x: 10, y: 10 })
-    tsA.cdp = realCdp
-    mgr.setTakeover('sessionA', false)
-    console.log('   OK takeover UI navigation, IME Chinese insertText, CDP error guard & auto browser detection verified (' + resolvedBrowser.source + ')')
+    console.log('   OK single-state AI control, tab_takeover, IME insertText, CDP error guard & auto browser detection verified (' + resolvedBrowser.source + ')')
 
     await mgr.open('sessionB', 'about:blank')
     await mgr.closeSession('sessionA')

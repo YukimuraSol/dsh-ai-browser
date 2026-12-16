@@ -159,6 +159,39 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ---- 标签页级 AI 接管状态（0.2.0）----
+    // 每个 pageId 一份 { aiControlled, title }。页体收到 state 消息时写入；
+    // 标签页标题组件（sidebar.right.pane.tab.title 槽位）订阅它来画 / 擦掉那颗琥珀色标识。
+    var aiPageState = { map: {}, listeners: [] };
+    function writeAiPageState(pageId, patch) {
+      if (!pageId) return;
+      var prev = aiPageState.map[pageId] || { aiControlled: false, title: '' };
+      var next = {
+        aiControlled: patch.aiControlled !== undefined ? !!patch.aiControlled : prev.aiControlled,
+        title: patch.title !== undefined ? String(patch.title || '') : prev.title
+      };
+      if (next.aiControlled === prev.aiControlled && next.title === prev.title) return;
+      aiPageState.map[pageId] = next;
+      for (var i = 0; i < aiPageState.listeners.length; i++) {
+        try { aiPageState.listeners[i](); } catch (e) {}
+      }
+    }
+    function useAiPageState(pageId) {
+      var _s = useState(function () { return aiPageState.map[pageId] || { aiControlled: false, title: '' }; });
+      var val = _s[0];
+      var setVal = _s[1];
+      useEffect(function () {
+        var sync = function () { setVal(aiPageState.map[pageId] || { aiControlled: false, title: '' }); };
+        aiPageState.listeners.push(sync);
+        sync();
+        return function () {
+          var i = aiPageState.listeners.indexOf(sync);
+          if (i >= 0) aiPageState.listeners.splice(i, 1);
+        };
+      }, [pageId]);
+      return val;
+    }
+
     function AiBrowserTab(props) {
       var visible = props.visible !== false;
       var sessionId = (props.scope && props.scope.sessionId) ? String(props.scope.sessionId) : '__default__';
@@ -210,7 +243,12 @@ window.__ModuleLoader__.load({
         viewport: { width: 1280, height: 800 },
         aiBusy: false,
         aiAction: '',
-        humanTakeover: false,
+        aiControlled: false,
+        // 初值就从标签页级 store 同步：受控页重挂载时立刻带出接管态，不依赖下一次 state 消息。
+        aiControlled: (function () {
+          var known = pageIdRef.current ? aiPageState.map[pageIdRef.current] : null;
+          return !!(known && known.aiControlled);
+        })(),
         error: ''
       });
       var st = _s[0];
@@ -312,9 +350,10 @@ window.__ModuleLoader__.load({
                 viewport: msg.viewport || stateRef.current.viewport,
                 aiBusy: !!msg.aiBusy,
                 aiAction: msg.aiAction || '',
-                humanTakeover: !!msg.humanTakeover,
+                aiControlled: !!msg.aiControlled,
                 error: ''
               });
+              writeAiPageState(pageIdRef.current || msg.pageId, { aiControlled: !!msg.aiControlled, title: msg.title || '' });
               stateRef.current = nextSt;
               setSt(nextSt);
               if (!urlEditingRef.current && msg.url && msg.url !== 'about:blank') {
@@ -385,9 +424,7 @@ window.__ModuleLoader__.load({
               }
             } else if (msg.type === 'error') {
               var errText = String(msg.message || 'error');
-              if (!/manual human takeover mode/i.test(errText)) {
-                setSt(function (prev) { return Object.assign({}, prev, { error: errText }); });
-              }
+              setSt(function (prev) { return Object.assign({}, prev, { error: errText }); });
             }
           };
 
@@ -542,7 +579,8 @@ window.__ModuleLoader__.load({
           }
           return;
         }
-        if (!stateRef.current.humanTakeover) return;
+        // 自由页（非 AI 接管）人可以操作；只有 AI 接管中的那一页锁住人的键鼠。
+        if (stateRef.current.aiControlled) return;
         e.preventDefault();
         var pt = mapCanvasCoords(e);
         if (eventType === 'mousePressed') {
@@ -581,7 +619,7 @@ window.__ModuleLoader__.load({
           send({ type: 'pick', action: 'step', deltaY: e.deltaY });
           return;
         }
-        if (!stateRef.current.humanTakeover) return;
+        if (stateRef.current.aiControlled) return;
         e.preventDefault();
         var pt = mapCanvasCoords(e);
         send({
@@ -597,7 +635,7 @@ window.__ModuleLoader__.load({
 
       function onKey(eventType, e) {
         if (pickModeRef.current) return;
-        if (!stateRef.current.humanTakeover) return;
+        if (stateRef.current.aiControlled) return;
         if (e.isComposing || composingRef.current || e.keyCode === 229 || e.key === 'Process') return;
         if (e.key === 'F5' || (e.ctrlKey && (e.key === 'r' || e.key === 'R'))) return;
         if ((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) return;
@@ -621,7 +659,7 @@ window.__ModuleLoader__.load({
         if (!target) return;
         var val = String(target.value || '');
         target.value = '';
-        if (val && stateRef.current.humanTakeover) {
+        if (val && !stateRef.current.aiControlled) {
           send({ type: 'input', kind: 'insertText', text: val });
         }
       }
@@ -634,7 +672,7 @@ window.__ModuleLoader__.load({
         composingRef.current = false;
         var text = String((e && e.data) || (e && e.target && e.target.value) || '');
         if (e && e.target) e.target.value = '';
-        if (text && stateRef.current.humanTakeover) {
+        if (text && !stateRef.current.aiControlled) {
           send({ type: 'input', kind: 'insertText', text: text });
         }
       }
@@ -645,7 +683,7 @@ window.__ModuleLoader__.load({
       }
 
       function onImePaste(e) {
-        if (!stateRef.current.humanTakeover) return;
+        if (stateRef.current.aiControlled) return;
         e.preventDefault();
         var text = e && e.clipboardData ? e.clipboardData.getData('text') : '';
         if (text) {
@@ -675,11 +713,9 @@ window.__ModuleLoader__.load({
 
       var statusText = !st.connected
         ? '连接中…'
-        : st.humanTakeover
-          ? '已接管'
-          : st.running
-            ? (st.viewport.width + '×' + st.viewport.height)
-            : '未启动';
+        : st.running
+          ? (st.viewport.width + '×' + st.viewport.height)
+          : '未启动';
 
       return h('div', {
         style: {
@@ -717,11 +753,13 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'desktop' ? ' active' : ''), onClick: function () { setMode('desktop'); } }, '桌面'),
             h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'mobile' ? ' active' : ''), onClick: function () { setMode('mobile'); } }, '手机')
           ),
-          h('button', {
+          // 「中断控制」只在 AI 接管中的标签页出现；自由页完全不渲染这个按钮。
+          st.aiControlled ? h('button', {
             type: 'button',
-            className: 'dsh-ab-btn' + (st.humanTakeover ? ' takeover' : ''),
-            onClick: function () { send({ type: 'takeover', enabled: !st.humanTakeover }); }
-          }, st.humanTakeover ? '交还 AI' : '接管'),
+            className: 'dsh-ab-btn takeover',
+            title: '收回 AI 对该标签页的控制权',
+            onClick: function () { send({ type: 'revoke-control' }); }
+          }, '中断控制') : null,
           hasUiBlock ? h('button', {
             type: 'button',
             className: 'dsh-ab-btn dsh-ab-pick' + (pickMode ? ' active' : ''),
@@ -819,7 +857,7 @@ window.__ModuleLoader__.load({
               tabIndex: -1,
               title: pickMode
                 ? '选取元素模式：点击元素直接插入输入框，滚轮/方向键切层，再点箭头退出'
-                : (st.humanTakeover ? '已接管：可直接点击、滚轮与键盘输入' : '只读预览中：点击工具栏「接管」后可手动操作'),
+                : (st.aiControlled ? 'AI 接管中：画面已锁住，点工具栏「中断控制」后可直接操作' : '自由页：可直接点击、滚轮与键盘输入'),
               onMouseDown: function (e) { onMouse('mousePressed', e); },
               onMouseUp: function (e) { onMouse('mouseReleased', e); },
               onMouseMove: function (e) { onMouse('mouseMoved', e); },
@@ -836,7 +874,7 @@ window.__ModuleLoader__.load({
                 height: st.viewportMode === 'follow' ? '100%' : 'auto',
                 objectFit: 'contain',
                 outline: 'none',
-                cursor: pickMode ? 'crosshair' : (st.humanTakeover ? 'pointer' : 'default'),
+                cursor: pickMode ? 'crosshair' : (st.aiControlled ? 'default' : 'pointer'),
                 boxShadow: st.viewportMode === 'follow' ? 'none' : '0 8px 28px rgba(0,0,0,.18)',
                 borderRadius: st.viewportMode === 'follow' ? '0' : '6px'
               }
@@ -860,7 +898,7 @@ window.__ModuleLoader__.load({
                 }
               });
             })(),
-            cursor.visible && !st.humanTakeover ? h('div', {
+            cursor.visible && st.aiControlled ? h('div', {
               className: 'dsh-ab-cursor' + ((cursor.x / (st.viewport.width || 1280)) > 0.65 ? ' flip' : ''),
               style: {
                 left: (Math.max(0, Math.min(100, (cursor.x / (st.viewport.width || 1280)) * 100))) + '%',
@@ -888,6 +926,48 @@ window.__ModuleLoader__.load({
             ) : null
           )
         )
+      );
+    }
+
+    /**
+     * 标签页标题区（sidebar.right.pane.tab.title 槽位，key 同为 dsh-ai-browser:page）。
+     * 左边是标识、右边是标题（标题才做溢出省略）；仅当该标签页正处于 AI 接管中时，在标题
+     * 左侧画一颗 13×13 的内联 SVG 琥珀色四角星芒（fill="#f59e0b"，title="AI 接管中"，不带任何文字）。退回自由页即消失。
+     */
+    function AiBrowserTabTitle(props) {
+      var useInfo = props.useTabInfo;
+      var info = typeof useInfo === 'function' ? useInfo() : null;
+      var tab = info && info.tab ? info.tab : null;
+      var parsed = tab ? parseResourceAddress(tab.contentId) : null;
+      var pid = parsed ? parsed.pageId : '';
+      var live = useAiPageState(pid);
+      // 槽位容器是 display:contents，这里自己成为 flex 容器：顺序固定为「标识 → 标题」。
+      // 标识必须在标题左侧，右侧容易被关闭按钮 × 或省略号盖住。
+      // 内联 SVG：path 上的 fill 直接写死 #f59e0b，不依赖 currentColor / 主题变量；
+      // 父级不设 overflow:hidden / mask，避免把 13px 的标识裁掉（标题文字自己才做省略）。
+      var titleText = live.title || (tab && tab.title) || 'AI 浏览器';
+      return h('span', {
+        style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, maxWidth: '100%' }
+      },
+        live.aiControlled ? h('span', {
+          title: 'AI 接管中',
+          'aria-label': 'AI 接管中',
+          style: { display: 'inline-flex', alignItems: 'center', flex: '0 0 auto', overflow: 'visible' }
+        }, h('svg', {
+          width: 13,
+          height: 13,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          'aria-hidden': 'true',
+          focusable: 'false',
+          style: { display: 'block', overflow: 'visible', flex: '0 0 auto' }
+        },
+          h('title', null, 'AI 接管中'),
+          h('path', { d: 'M8 1.4l1.85 4.55L14.6 8 9.85 9.85 8 14.6 6.15 9.85 1.4 8l4.75-2.05z', fill: '#f59e0b' })
+        )) : null,
+        h('span', {
+          style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }
+        }, titleText)
       );
     }
 
@@ -968,8 +1048,27 @@ window.__ModuleLoader__.load({
         var ctrlWsRef = { ws: null };
         var srRef = { sr: null };
         var resourceTypeReady = false;
+        // 2026-12-16: 整页刷新 / 跳转离开 DSH 页面时，浏览器会卸载页面里已打开的侧栏标签页，
+        // 卸载走的也是 onClose；那不该被当成「用户点了 ×」，否则每次刷新都会销毁接管页并
+        // 给 AI 注入一条「标签页已被用户关闭」。pagehide / beforeunload 先立标记，
+        // sendSidebarClosed 看到标记就什么都不发；pageshow（含 bfcache 恢复）把标记复位。
+        var isPageUnloading = false;
+        var markPageUnloading = function () { isPageUnloading = true; };
+        var clearPageUnloading = function () { isPageUnloading = false; };
+        ctx.effect(function () {
+          window.addEventListener('pagehide', markPageUnloading);
+          window.addEventListener('beforeunload', markPageUnloading);
+          window.addEventListener('pageshow', clearPageUnloading);
+          return function () {
+            window.removeEventListener('pagehide', markPageUnloading);
+            window.removeEventListener('beforeunload', markPageUnloading);
+            window.removeEventListener('pageshow', clearPageUnloading);
+            isPageUnloading = false;
+          };
+        }, 'dsh-ai-browser: page unload guard');
 
         function sendSidebarClosed(sid, pid) {
+          if (isPageUnloading) return;
           if (sid && ctrlWsRef.ws && ctrlWsRef.ws.readyState === 1) {
             try { ctrlWsRef.ws.send(JSON.stringify({ type: 'sidebar-closed', sessionId: sid, pageId: pid || '' })); } catch (e) {}
           }
@@ -1019,6 +1118,15 @@ window.__ModuleLoader__.load({
                 }, AiBrowserResourceBody);
               });
             }, 'dsh-ai-browser: register native resource tab body');
+            // 标签页标题区：网页标题 + AI 接管中标识（只有接管中的标签页才有那颗琥珀色 SVG）。
+            subCtx.effect(function () {
+              return slotsSvc.inject('sidebar.right.pane.tab.title', function () {
+                return slotsSvc.register({
+                  name: 'sidebar.right.pane.tab.title',
+                  key: nativeId
+                }, AiBrowserTabTitle);
+              });
+            }, 'dsh-ai-browser: register native resource tab title');
             resourceTypeReady = true;
           }
         }
