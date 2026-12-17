@@ -275,6 +275,9 @@ window.__ModuleLoader__.load({
         var disposed = false;
         var retryTimer = 0;
         var retryMs = 800;
+        // 原生标签页在会话身份尚未解析出来时不建立连接；否则首帧会把新页
+        // 创建到 __default__，随后 openResource 又把这个错误作用域固化下来。
+        if (!sessionId) return;
         setCursor({ visible: false, x: 0, y: 0, label: '', mode: 'thinking', rippleKey: 0 });
         lastFollowRef.current = { w: 0, h: 0 };
         autoStartedRef.current = false;
@@ -443,7 +446,8 @@ window.__ModuleLoader__.load({
           clearTimeout(retryTimer);
           if (wsRef.current) {
             try {
-              if (!upgradedRef.current && wsRef.current.readyState === 1) {
+              var unloading = typeof props.isPageUnloading === 'function' && props.isPageUnloading();
+              if (!unloading && !upgradedRef.current && wsRef.current.readyState === 1) {
                 wsRef.current.send(JSON.stringify({ type: 'close' }));
               }
               wsRef.current.close();
@@ -985,6 +989,65 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // 原生 TabRecord 不含 sessionId；openTabs 的 { sessionId, tabId, ... } 清单
+    // 才是标签所属会话的权威反查来源。onScreen 则是 string | undefined，不能 String(object)。
+    function validSessionId(value) {
+      var candidate = typeof value === 'string' ? value : (value && typeof value === 'object' ? value.sessionId : '');
+      if (typeof candidate !== 'string') return '';
+      var sid = candidate.trim();
+      return sid && sid !== '__default__' ? sid : '';
+    }
+
+    function sessionIdFromRoute(href) {
+      try {
+        var u = new URL(href || window.location.href);
+        var direct = validSessionId(u.searchParams.get('sessionId')) || validSessionId(u.searchParams.get('session'));
+        if (direct) return direct;
+        var path = u.pathname + (u.hash && u.hash.indexOf('#/') === 0 ? u.hash.slice(1) : '');
+        var match = path.match(/\/sessions?\/([^/?#]+)/);
+        return match ? validSessionId(decodeURIComponent(match[1])) : '';
+      } catch (e) { return ''; }
+    }
+
+    function resolveNativeSessionId(parsed, tab, sr, betterSidebar, href) {
+      var sid = validSessionId(parsed && parsed.sessionId);
+      if (sid) return sid;
+      sid = validSessionId(tab && tab.sessionId);
+      if (sid) return sid;
+      try {
+        var screenSid = validSessionId(sr && sr.onScreen && typeof sr.onScreen.getSnapshot === 'function' ? sr.onScreen.getSnapshot() : '');
+        var rows = sr && sr.openTabs && typeof sr.openTabs.getSnapshot === 'function' ? sr.openTabs.getSnapshot() : [];
+        var inventorySid = '';
+        var ambiguousInventory = false;
+        for (var i = 0; i < rows.length; i++) {
+          if (tab && rows[i] && rows[i].tabId === tab.id) {
+            sid = validSessionId(rows[i].sessionId);
+            if (!sid) continue;
+            // tabId 只在单个会话内唯一，openTabs 却会列出其他已保存会话；
+            // 当前 onScreen 用于消除跨会话重名，不能把第一条同 ID 记录当成本页。
+            if (screenSid) {
+              if (sid === screenSid) return sid;
+            } else if (inventorySid && inventorySid !== sid) {
+              ambiguousInventory = true;
+            } else {
+              inventorySid = sid;
+            }
+          }
+        }
+        if (screenSid) return screenSid;
+        if (inventorySid && !ambiguousInventory) return inventorySid;
+      } catch (e) {}
+      try {
+        sid = validSessionId(sr && sr.onScreen && typeof sr.onScreen.getSnapshot === 'function' ? sr.onScreen.getSnapshot() : '');
+        if (sid) return sid;
+      } catch (e) {}
+      try {
+        sid = validSessionId(betterSidebar && typeof betterSidebar.getSnapshot === 'function' ? betterSidebar.getSnapshot() : '');
+        if (sid) return sid;
+      } catch (e) {}
+      return sessionIdFromRoute(href);
+    }
+
     function AiBrowserResourceBody(props) {
       var useInfo = props.useTabInfo;
       if (!useInfo) {
@@ -995,12 +1058,33 @@ window.__ModuleLoader__.load({
       }
       var info = typeof useInfo === 'function' ? useInfo() : null;
       var tab = info && info.tab ? info.tab : null;
-      var parsed = tab ? parseResourceAddress(tab.contentId) : null;
+      var parsedAddress = tab ? parseResourceAddress(tab.contentId) : null;
+      var parsed = parsedAddress && validSessionId(parsedAddress.sessionId) ? parsedAddress : null;
       var sr = props.ctx && typeof props.ctx.get === 'function' ? props.ctx.get('sidebarRight') : null;
-      var fallbackSid = (tab && tab.sessionId) || (sr && sr.onScreen && typeof sr.onScreen.getSnapshot === 'function' ? sr.onScreen.getSnapshot() : '') || '__default__';
-      var sid = parsed ? parsed.sessionId : String(fallbackSid);
-      var pid = parsed ? parsed.pageId : '';
+      var betterSidebar = props.ctx && typeof props.ctx.get === 'function' ? props.ctx.get('betterSidebar') : null;
+      var sid = resolveNativeSessionId(parsedAddress, tab, sr, betterSidebar);
+      var pid = parsedAddress ? parsedAddress.pageId : '';
       var vis = tab ? (tab.visible !== false) : true;
+      var sessionProbe = useState(0);
+      var retrySessionProbe = sessionProbe[1];
+
+      useEffect(function () {
+        if (parsed || sid || !tab) return;
+        var refresh = function () { retrySessionProbe(function (n) { return n + 1; }); };
+        var unsubscribers = [];
+        try { if (sr && sr.openTabs && typeof sr.openTabs.subscribe === 'function') unsubscribers.push(sr.openTabs.subscribe(refresh)); } catch (e) {}
+        try { if (sr && sr.onScreen && typeof sr.onScreen.subscribe === 'function') unsubscribers.push(sr.onScreen.subscribe(refresh)); } catch (e) {}
+        try {
+          var subscribeBetter = betterSidebar && (betterSidebar.subscribeState || betterSidebar.subscribe);
+          if (typeof subscribeBetter === 'function') unsubscribers.push(subscribeBetter.call(betterSidebar, refresh));
+        } catch (e) {}
+        refresh();
+        return function () {
+          for (var i = 0; i < unsubscribers.length; i++) {
+            try { if (typeof unsubscribers[i] === 'function') unsubscribers[i](); } catch (e) {}
+          }
+        };
+      }, [tab && tab.id, !!parsed, !!sid]);
 
       useEffect(function () {
         if (!tab || !tab.signal || !sid || !pid) return;
@@ -1015,28 +1099,40 @@ window.__ModuleLoader__.load({
         };
       }, [tab && tab.id, sid, pid]);
 
+      function upgradeResource(targetSid, newPid) {
+        var address = makeResourceAddress(targetSid, newPid);
+        if (tab && tab.actions && typeof tab.actions.openResource === 'function') {
+          try {
+            tab.actions.openResource(address, { replaceTab: true });
+            return;
+          } catch (e) {}
+        }
+        if (sr && typeof sr.openResource === 'function') {
+          try {
+            sr.openResource(address, { replaceTab: tab ? tab.id : undefined, revealIfOpened: true });
+          } catch (e) {}
+        }
+      }
+
+      // 修复前已经留下的 __default__ 资源也迁回真实会话；普通新标签页仍由
+      // AiBrowserTab 收到首个 pageId 后走同一条原位升级路径。
+      useEffect(function () {
+        if (parsed || !parsedAddress || !sid || !pid) return;
+        upgradeResource(sid, pid);
+      }, [!!parsed, sid, pid]);
+
+      if (!sid) {
+        return h('div', { style: { padding: '18px', opacity: 0.65, fontSize: '12px' } }, '正在关联会话…');
+      }
+
       return h(AiBrowserTab, {
         ctx: props.ctx,
+        isPageUnloading: props.isPageUnloading,
         scope: { sessionId: sid },
         tab: { id: (tab && tab.id) || ('res-' + pid), meta: { pageId: pid } },
         pageId: pid,
         isResource: !!parsed,
-        onUpgradeToResource: !parsed ? function (targetSid, newPid) {
-          if (tab && tab.actions && typeof tab.actions.openResource === 'function') {
-            try {
-              tab.actions.openResource(makeResourceAddress(targetSid, newPid), { replaceTab: true });
-              return;
-            } catch (e) {}
-          }
-          if (sr && typeof sr.openResource === 'function') {
-            try {
-              sr.openResource(makeResourceAddress(targetSid, newPid), {
-                replaceTab: tab ? tab.id : undefined,
-                revealIfOpened: true
-              });
-            } catch (e) {}
-          }
-        } : undefined,
+        onUpgradeToResource: !parsed ? upgradeResource : undefined,
         visible: vis
       });
     }
@@ -1113,7 +1209,11 @@ window.__ModuleLoader__.load({
                   name: 'sidebar.right.pane.tab',
                   key: nativeId,
                   inject: function () {
-                    return { ctx: subCtx, onResourceClosed: sendSidebarClosed };
+                  return {
+                    ctx: subCtx,
+                    onResourceClosed: sendSidebarClosed,
+                    isPageUnloading: function () { return isPageUnloading; }
+                  };
                   }
                 }, AiBrowserResourceBody);
               });
@@ -1302,6 +1402,7 @@ window.__ModuleLoader__.load({
                 component: function (tabProps) {
                   return h(AiBrowserTab, Object.assign({}, tabProps, {
                     isResource: false,
+                    isPageUnloading: function () { return isPageUnloading; },
                     onUpgradeToResource: upgradeToResource
                   }));
                 },

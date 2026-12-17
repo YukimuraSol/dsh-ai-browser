@@ -64,6 +64,8 @@ async function run() {
     console.log('0b. Testing WebSocket base URL resolution (Desktop shell vs plain page)...')
     await import('./ws-url-check.mjs')
     await import('./ws-url-guard.mjs')
+    console.log('0c. Testing native sidebar sessionId resolution and unload guards...')
+    await import('./session-id-check.mjs')
 
     console.log('1. Opening live page in sessionA + auto-open push...')
     // 单状态模型（0.2.0）：browser_open 不抢用户已经开着的自由页，只接管它自己这一页；
