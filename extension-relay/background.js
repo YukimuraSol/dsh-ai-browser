@@ -66,6 +66,7 @@ function genInstanceId() {
 
 function isRelayableUrl(url) {
   const u = String(url || '')
+  if (/^https?:\/\/ntp\.msn\.(cn|com)\/edge\/ntp/i.test(u)) return false
   return u.startsWith('http://') || u.startsWith('https://') || u.startsWith('file://')
 }
 

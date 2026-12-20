@@ -40,7 +40,7 @@ function readExtensionVersion() {
 
 function revealDirectory(dir) {
   if (process.platform === 'win32') {
-    const child = spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore', windowsHide: true })
+    const child = spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore', windowsHide: false })
     child.unref()
     return
   }
