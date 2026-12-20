@@ -1031,11 +1031,12 @@ async function disconnectWs({ detach = false } = {}) {
 function scheduleReconnect() {
   if (!enabled) return
   clearReconnect()
+  const delay = reconnectDelayMs
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     connectToDsh().catch(() => {})
-  }, reconnectDelayMs)
-  reconnectDelayMs = Math.min(reconnectDelayMs * 1.6, 10000)
+  }, delay)
+  reconnectDelayMs = Math.min(reconnectDelayMs + 1000, 5000)
 }
 
 async function connectToDsh() {
@@ -1165,7 +1166,7 @@ async function applyEnabledState(nextEnabled) {
 
 chrome.tabs.onActivated.addListener(() => scheduleTabRefresh())
 chrome.tabs.onUpdated.addListener((_id, changeInfo) => {
-  if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete') {
+  if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete' || changeInfo.mutedInfo !== undefined) {
     scheduleTabRefresh()
   }
 })
@@ -1187,13 +1188,16 @@ chrome.windows.onFocusChanged.addListener(() => scheduleTabRefresh())
 chrome.windows.onRemoved.addListener((windowId) => { windowOwners.delete(windowId); scheduleTabRefresh() })
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm && alarm.name === KEEPALIVE_ALARM && enabled) {
+  if (!alarm || alarm.name !== KEEPALIVE_ALARM) return
+  ;(async () => {
+    await loadConfig()
+    if (!enabled) return
     if (wsConnected) {
       sendWs({ type: 'pong', instanceId, ts: Date.now() })
     } else {
-      connectToDsh().catch(() => {})
+      await connectToDsh()
     }
-  }
+  })().catch(() => {})
 })
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -1204,6 +1208,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return
     }
     if (msg.type === 'get_status') {
+      if (enabled && !wsConnected) {
+        connectToDsh().catch(() => {})
+      }
       sendResponse({
         ok: true,
         enabled,

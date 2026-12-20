@@ -98,6 +98,81 @@ window.__ModuleLoader__.load({
       finish();
     }
 
+    function DisconnectedExtGuide() {
+      var infoState = useState({ dir: '', loading: true, note: '' });
+      var info = infoState[0];
+      var setInfo = infoState[1];
+      var copiedState = useState(false);
+      var copied = copiedState[0];
+      var setCopied = copiedState[1];
+
+      useEffect(function () {
+        var alive = true;
+        window.fetch(buildHttpUrl('/ai-browser/extension/info'), { credentials: 'same-origin', cache: 'no-store' })
+          .then(function (res) { return res.ok ? res.json() : null; })
+          .then(function (data) {
+            if (!alive) return;
+            setInfo({ dir: String((data && data.dir) || ''), loading: false, note: '' });
+          })
+          .catch(function () {
+            if (!alive) return;
+            setInfo({ dir: '', loading: false, note: '读取扩展目录失败' });
+          });
+        return function () { alive = false; };
+      }, []);
+
+      if (!info.dir && !info.note) return null;
+
+      function onCopy() {
+        copyTextToClipboard(info.dir, function () {
+          setCopied(true);
+          window.setTimeout(function () { setCopied(false); }, 1500);
+        });
+      }
+
+      function onReveal() {
+        setInfo(function (prev) { return Object.assign({}, prev, { note: '正在打开扩展目录…' }); });
+        window.fetch(buildHttpUrl('/ai-browser/extension/reveal'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'x-dsh-ai-browser-reveal': '1' }
+        })
+          .then(function (res) { return res.ok ? res.json() : null; })
+          .then(function (body) {
+            setInfo(function (prev) { return Object.assign({}, prev, { note: body && body.ok ? '已在文件管理器中打开目录' : '打开目录失败' }); });
+          })
+          .catch(function () {
+            setInfo(function (prev) { return Object.assign({}, prev, { note: '打开目录失败' }); });
+          });
+      }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', width: '100%', maxWidth: '380px', marginTop: '4px' } },
+        info.dir ? h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+          h('input', {
+            value: info.dir,
+            readOnly: true,
+            'aria-label': 'DSH AI Browser Relay 扩展目录',
+            onFocus: function (e) { e.target.select(); },
+            style: {
+              flex: '1 1 auto',
+              minWidth: 0,
+              height: '28px',
+              padding: '0 8px',
+              borderRadius: '6px',
+              border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.14))',
+              background: 'var(--dsw-alias-bg-layer-0, rgba(0,0,0,.15))',
+              color: 'inherit',
+              fontSize: '11px'
+            }
+          }),
+          h('button', { type: 'button', className: 'dsh-ab-btn', onClick: onCopy }, copied ? '已复制' : '复制路径'),
+          h('button', { type: 'button', className: 'dsh-ab-btn', onClick: onReveal }, '打开文件夹')
+        ) : null,
+        info.note ? h('div', { style: { fontSize: '11px', opacity: 0.72 } }, info.note) : null
+      );
+    }
+
     function modifiersFromEvent(e) {
       return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
     }
@@ -1204,6 +1279,7 @@ window.__ModuleLoader__.load({
           (isExternal && !st.available) ? h('div', { className: 'dsh-ab-ext-card' },
             h('div', { style: { fontSize: '14px', fontWeight: 600 } }, extUnavailCopy.title),
             h('div', { style: { fontSize: '12px', opacity: 0.78, lineHeight: 1.5 } }, extUnavailCopy.desc),
+            (st.unavailableReason === 'extension_disconnected') ? h(DisconnectedExtGuide, null) : null,
             h('div', { className: 'dsh-ab-ext-actions' },
               extUnavailCopy.canFocus ? h('button', {
                 type: 'button',

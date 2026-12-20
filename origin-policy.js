@@ -11,7 +11,7 @@
  * Three accepted shapes:
  *  - no Origin at all: a non-browser client (the self-check, a probe);
  *  - a loopback host, whatever port: the Web UI on 127.0.0.1 / localhost;
- *  - `app:` / `file:` / the literal `null` origin, which is what the Desktop
+ *  - `app:` / `dsh-app:` / `file:` / the literal `null` origin, which the Desktop
  *    shell's renderer sends — but ONLY when the Host header is still loopback,
  *    so a remote page cannot borrow the desktop's origin to reach this route.
  *
@@ -36,6 +36,7 @@ export function isLocalOrigin(req) {
     if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') return true
     if (
       u.protocol === 'app:' ||
+      u.protocol === 'dsh-app:' ||
       u.protocol === 'file:' ||
       u.protocol === 'chrome-extension:' ||
       u.protocol === 'edge-extension:' ||
