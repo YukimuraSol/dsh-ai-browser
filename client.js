@@ -63,6 +63,41 @@ window.__ModuleLoader__.load({
       return url.toString();
     }
 
+    function buildHttpUrl(path) {
+      return new URL(path, wsBase()).toString();
+    }
+
+    function fallbackCopyText(text) {
+      try {
+        var area = document.createElement('textarea');
+        area.value = String(text || '');
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.left = '-1000px';
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        if (area.parentNode) area.parentNode.removeChild(area);
+      } catch (e) {}
+    }
+
+    function copyTextToClipboard(text, onDone) {
+      var val = String(text || '');
+      if (!val) return;
+      var finish = function () { if (typeof onDone === 'function') onDone(); };
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(val).then(finish, function () {
+            fallbackCopyText(val);
+            finish();
+          });
+          return;
+        }
+      } catch (e) {}
+      fallbackCopyText(val);
+      finish();
+    }
+
     function modifiersFromEvent(e) {
       return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
     }
@@ -71,6 +106,22 @@ window.__ModuleLoader__.load({
       if (btn === 1) return 'middle';
       if (btn === 2) return 'right';
       return 'left';
+    }
+
+    function clientDpr() {
+      var raw = (typeof window !== 'undefined' && Number(window.devicePixelRatio)) || 1;
+      if (!isFinite(raw) || raw < 1) raw = 1;
+      return Math.round(Math.min(raw, 2) * 100) / 100;
+    }
+
+    function arrayBufferToBase64(buf) {
+      var bytes = new Uint8Array(buf);
+      var chunk = 0x8000;
+      var parts = [];
+      for (var i = 0; i < bytes.length; i += chunk) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+      }
+      return btoa(parts.join(''));
     }
 
     function ensureStyles() {
@@ -98,7 +149,7 @@ window.__ModuleLoader__.load({
         '.dsh-ab-url:focus{border-color:rgba(255,255,255,.35) !important;background:rgba(0,0,0,.22)}',
         '.dsh-ab-pill{font-size:11px;padding:3px 8px;border-radius:99px;background:rgba(255,255,255,.1);color:var(--dsw-alias-label-secondary,rgba(255,255,255,.8));white-space:nowrap;flex-shrink:0;min-width:62px;text-align:center}',
         '.dsh-ab-stage-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;max-width:100%;max-height:100%}',
-        '.dsh-ab-cursor{position:absolute;pointer-events:none;z-index:20;display:flex;align-items:center;gap:6px;transform:translate(-9px,-9px);transition:left .22s cubic-bezier(.22,.8,.28,1),top .22s cubic-bezier(.22,.8,.28,1),opacity .25s ease}',
+        '.dsh-ab-cursor{position:absolute;pointer-events:none;z-index:60;display:flex;align-items:center;gap:6px;transform:translate(-9px,-9px);transition:left .22s cubic-bezier(.22,.8,.28,1),top .22s cubic-bezier(.22,.8,.28,1),opacity .25s ease}',
         '.dsh-ab-cursor.flip{flex-direction:row-reverse;transform:translate(calc(-100% + 9px),-9px)}',
         '.dsh-ab-reticle{position:relative;width:18px;height:18px;display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:2px;filter:drop-shadow(0 1px 3px rgba(0,0,0,.45))}',
         '.dsh-ab-reticle i{display:block;width:5px;height:5px;border-radius:50%;background:#fff;border:1.5px solid #24382f;animation:dshAbPulse 1.1s ease-in-out infinite}',
@@ -107,6 +158,16 @@ window.__ModuleLoader__.load({
         '.dsh-ab-ripple{position:absolute;left:-5px;top:-5px;width:28px;height:28px;border-radius:50%;border:2px solid rgba(65,124,91,.85);animation:dshAbRipple .48s ease-out forwards}',
         '.dsh-ab-tag{padding:3px 9px;border-radius:999px;background:rgba(20,24,30,.92);color:rgba(195,204,214,.52);font-size:11px;font-weight:550;line-height:1.25;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.12);max-width:210px;overflow:hidden;text-overflow:ellipsis}',
         '.dsh-ab-tag-text{display:inline-block;background:linear-gradient(110deg,rgba(195,204,214,.42) 0%,rgba(195,204,214,.42) 38%,#ffffff 50%,rgba(195,204,214,.42) 62%,rgba(195,204,214,.42) 100%);background-size:250% 100%;background-position:100% 0;-webkit-background-clip:text;background-clip:text;color:transparent;animation:dshAbShimmer 1.6s linear infinite}',
+        '.dsh-ab-fcbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;font-size:12px;background:rgba(59,130,246,.14);color:var(--dsw-alias-label-primary,inherit);border-bottom:1px solid rgba(59,130,246,.3);flex-shrink:0}',
+        '.dsh-ab-fcbar-actions{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}',
+        '.dsh-ab-fcbar-primary{background:rgba(59,130,246,.85);color:#fff;font-weight:600}',
+        '.dsh-ab-fcbar-primary:hover{background:rgba(59,130,246,1);color:#fff}',
+        '.dsh-ab-ext-badge{font-size:11px;padding:3px 8px;border-radius:99px;background:rgba(16,185,129,.18);color:#34d399;border:1px solid rgba(16,185,129,.35);white-space:nowrap;flex-shrink:0;font-weight:600}',
+        '.dsh-ab-ext-card{max-width:420px;width:90%;padding:22px 24px;border-radius:12px;background:rgba(24,28,34,.92);border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));box-shadow:0 12px 32px rgba(0,0,0,.28);text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;color:var(--dsw-alias-label-primary,#fff)}',
+        '.dsh-ab-ext-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:6px}',
+        '.dsh-ab-ext-menu{position:absolute;top:42px;right:8px;z-index:40;width:300px;max-height:320px;overflow:auto;border-radius:10px;background:rgba(20,24,30,.96);border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.16));box-shadow:0 12px 28px rgba(0,0,0,.38);padding:6px;display:flex;flex-direction:column;gap:4px}',
+        '.dsh-ab-ext-item{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;text-align:left;padding:6px 8px;border-radius:7px;border:0;background:transparent;color:var(--dsw-alias-label-primary,#fff);cursor:pointer;font:inherit;font-size:12px}',
+        '.dsh-ab-ext-item:hover{background:rgba(255,255,255,.12)}',
         '@keyframes dshAbShimmer{0%{background-position:100% 0}100%{background-position:0% 0}}',
         '@keyframes dshAbPulse{0%,100%{transform:scale(.88);opacity:.75}50%{transform:scale(1.12);opacity:1}}',
         '@keyframes dshAbRipple{from{transform:scale(.45);opacity:.95}to{transform:scale(1.65);opacity:0}}'
@@ -156,6 +217,45 @@ window.__ModuleLoader__.load({
         h('circle', { cx: 12, cy: 12, r: 9 }),
         h('path', { d: 'M3.6 9h16.8M3.6 15h16.8' }),
         h('path', { d: 'M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18' })
+      );
+    }
+
+    function RealBrowserIcon(size) {
+      var s = typeof size === 'number' ? size : 15;
+      return h('svg', {
+        width: s,
+        height: s,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.8,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round'
+      },
+        h('rect', { x: 3, y: 4, width: 18, height: 15, rx: 2.5 }),
+        h('path', { d: 'M3 9h18' }),
+        h('circle', { cx: 7, cy: 6.5, r: 0.7, fill: 'currentColor', stroke: 'none' }),
+        h('circle', { cx: 10, cy: 6.5, r: 0.7, fill: 'currentColor', stroke: 'none' }),
+        h('path', { d: 'M10.5 14l2 2 4-4' })
+      );
+    }
+
+    function MuteIcon(muted) {
+      return h('svg', {
+        width: 14,
+        height: 14,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.9,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true'
+      },
+        h('polygon', { points: '11 5 6 9 2 9 2 15 6 15 11 19 11 5' }),
+        muted
+          ? h('path', { d: 'M22 9l-6 6M16 9l6 6' })
+          : h('path', { d: 'M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14' })
       );
     }
 
@@ -234,16 +334,31 @@ window.__ModuleLoader__.load({
       var _ime = useState({ left: 50, top: 50 });
       var imePos = _ime[0];
       var setImePos = _ime[1];
+      var fileInputRef = useRef(null);
+      var dprSyncedRef = useRef(0);
+      var _fc = useState(null);
+      var fileChooser = _fc[0];
+      var setFileChooser = _fc[1];
+      var fileChooserRef = useRef(null);
+      fileChooserRef.current = fileChooser;
+
+      var _em = useState(false);
+      var extMenuOpen = _em[0];
+      var setExtMenuOpen = _em[1];
 
       var _s = useState({
         connected: false,
         running: false,
+        source: (pageIdRef.current && pageIdRef.current.indexOf('ext:') === 0) ? 'external' : 'builtin',
+        available: true,
+        unavailableReason: null,
+        visibility: null,
+        externalBrowsers: [],
         url: '',
         viewportMode: 'follow',
         viewport: { width: 1280, height: 800 },
         aiBusy: false,
         aiAction: '',
-        aiControlled: false,
         // 初值就从标签页级 store 同步：受控页重挂载时立刻带出接管态，不依赖下一次 state 消息。
         aiControlled: (function () {
           var known = pageIdRef.current ? aiPageState.map[pageIdRef.current] : null;
@@ -345,9 +460,15 @@ window.__ModuleLoader__.load({
                   }
                 } catch (e) {}
               }
+              var isExtMsg = msg.source === 'external';
               var nextSt = Object.assign({}, stateRef.current, {
                 connected: true,
                 running: !!msg.running,
+                source: isExtMsg ? 'external' : 'builtin',
+                available: isExtMsg ? (msg.available !== false) : true,
+                unavailableReason: isExtMsg ? (msg.unavailableReason || null) : null,
+                visibility: isExtMsg ? (msg.visibility || null) : null,
+                externalBrowsers: Array.isArray(msg.externalBrowsers) ? msg.externalBrowsers : stateRef.current.externalBrowsers,
                 url: msg.url || '',
                 viewportMode: msg.viewportMode || stateRef.current.viewportMode,
                 viewport: msg.viewport || stateRef.current.viewport,
@@ -359,23 +480,43 @@ window.__ModuleLoader__.load({
               writeAiPageState(pageIdRef.current || msg.pageId, { aiControlled: !!msg.aiControlled, title: msg.title || '' });
               stateRef.current = nextSt;
               setSt(nextSt);
+              if (isExtMsg && !nextSt.available) {
+                pendingFrameRef.current = null;
+                if (canvasRef.current) {
+                  try {
+                    var cClr = canvasRef.current;
+                    var ctxClr = cClr.getContext('2d');
+                    if (ctxClr) ctxClr.clearRect(0, 0, cClr.width, cClr.height);
+                  } catch (e) {}
+                }
+              }
               if (!urlEditingRef.current && msg.url && msg.url !== 'about:blank') {
                 urlInputRef.current = msg.url;
                 setUrlInput(msg.url);
               }
-              if (!msg.followSizeInitialized && msg.viewportMode === 'follow' && visibleRef.current && stageRef.current) {
-                var sr = stageRef.current.getBoundingClientRect();
-                var sw = Math.round(sr.width);
-                var sh = Math.round(sr.height);
-                if (sw >= 180 && sh >= 180) {
-                  lastFollowRef.current = { w: sw, h: sh };
-                  send({ type: 'viewport', mode: 'follow', width: sw, height: sh, initOnly: true });
+              if (!isExtMsg) {
+                var sentViewport = false;
+                var curDpr = clientDpr();
+                if (!msg.followSizeInitialized && msg.viewportMode === 'follow' && visibleRef.current && stageRef.current) {
+                  var sr = stageRef.current.getBoundingClientRect();
+                  var sw = Math.round(sr.width);
+                  var sh = Math.round(sr.height);
+                  if (sw >= 180 && sh >= 180) {
+                    lastFollowRef.current = { w: sw, h: sh };
+                    dprSyncedRef.current = curDpr;
+                    sentViewport = true;
+                    send({ type: 'viewport', mode: 'follow', width: sw, height: sh, dpr: curDpr, initOnly: true });
+                  }
                 }
-              }
-              if (!msg.running && !msg.aiBusy && visibleRef.current && !autoStartedRef.current) {
-                autoStartedRef.current = true;
-                var initUrl = String((msg.url && msg.url !== 'about:blank') ? msg.url : (urlInputRef.current || '')).trim();
-                if (initUrl) send({ type: 'goto', url: initUrl });
+                if (!sentViewport && visibleRef.current && dprSyncedRef.current !== curDpr && Number(msg.dpr || 1) !== curDpr) {
+                  dprSyncedRef.current = curDpr;
+                  send({ type: 'viewport', mode: msg.viewportMode || stateRef.current.viewportMode, dpr: curDpr });
+                }
+                if (!msg.running && !msg.aiBusy && visibleRef.current && !autoStartedRef.current) {
+                  autoStartedRef.current = true;
+                  var initUrl = String((msg.url && msg.url !== 'about:blank') ? msg.url : (urlInputRef.current || '')).trim();
+                  if (initUrl) send({ type: 'goto', url: initUrl });
+                }
               }
               if (msg.aiBusy) {
                 clearTimeout(cursorTimerRef.current);
@@ -407,14 +548,55 @@ window.__ModuleLoader__.load({
               if (typeof createImageBitmap === 'function') {
                 createImageBitmap(blob2).then(function (bmp) {
                   var c = canvasRef.current;
-                  var vp = stateRef.current.viewport || { width: 1280, height: 800 };
                   if (!c) { bmp.close(); return; }
-                  if (c.width !== vp.width || c.height !== vp.height) { c.width = vp.width; c.height = vp.height; }
+                  var bw = bmp.width || (stateRef.current.viewport && stateRef.current.viewport.width) || 1280;
+                  var bh = bmp.height || (stateRef.current.viewport && stateRef.current.viewport.height) || 800;
+                  if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
                   var ctx2d = c.getContext('2d');
-                  if (ctx2d) ctx2d.drawImage(bmp, 0, 0, vp.width, vp.height);
+                  if (ctx2d) ctx2d.drawImage(bmp, 0, 0, bw, bh);
                   bmp.close();
                 }).catch(function () {});
               }
+            } else if (msg.type === 'filechooser' && msg.requestId) {
+              var nextReq = {
+                requestId: String(msg.requestId),
+                multiple: !!msg.multiple,
+                accept: String(msg.accept || ''),
+                uploading: false,
+                error: '',
+                autoOpened: false
+              };
+              fileChooserRef.current = nextReq;
+              var inp = fileInputRef.current;
+              var opened = false;
+              if (inp) {
+                inp.multiple = nextReq.multiple;
+                inp.accept = nextReq.accept || '';
+                inp.value = '';
+                if (typeof inp.showPicker === 'function') {
+                  try {
+                    inp.showPicker();
+                    opened = true;
+                  } catch (e) {
+                    opened = false;
+                  }
+                } else {
+                  try {
+                    inp.click();
+                    opened = true;
+                  } catch (e) {
+                    opened = false;
+                  }
+                }
+              }
+              nextReq.autoOpened = opened;
+              setFileChooser(nextReq);
+            } else if (msg.type === 'filechooser-closed') {
+              setFileChooser(function (prev) {
+                if (!prev) return null;
+                if (!msg.requestId || prev.requestId === String(msg.requestId)) return null;
+                return prev;
+              });
             } else if (msg.type === 'pick_hover') {
               if (pickModeRef.current) {
                 setPickRect(msg.rect || null);
@@ -432,6 +614,8 @@ window.__ModuleLoader__.load({
           };
 
           ws.onclose = function () {
+            dprSyncedRef.current = 0;
+            setFileChooser(null);
             setSt(function (prev) { return Object.assign({}, prev, { connected: false }); });
             if (!disposed) {
               retryTimer = setTimeout(connect, retryMs);
@@ -467,7 +651,7 @@ window.__ModuleLoader__.load({
             setPickRect(null);
             send({ type: 'pick', action: 'clear' });
           }
-        } else if (stateRef.current.connected && !stateRef.current.running && !stateRef.current.aiBusy && !autoStartedRef.current) {
+        } else if (stateRef.current.source !== 'external' && stateRef.current.connected && !stateRef.current.running && !stateRef.current.aiBusy && !autoStartedRef.current) {
           autoStartedRef.current = true;
           var initUrl2 = String((stateRef.current.url && stateRef.current.url !== 'about:blank') ? stateRef.current.url : (urlInputRef.current || '')).trim();
           if (initUrl2) send({ type: 'goto', url: initUrl2 });
@@ -525,7 +709,7 @@ window.__ModuleLoader__.load({
           if (!visibleRef.current) return;
           clearTimeout(resizeTimerRef.current);
           resizeTimerRef.current = setTimeout(function () {
-            if (!visibleRef.current || stateRef.current.viewportMode !== 'follow') return;
+            if (!visibleRef.current || stateRef.current.source === 'external' || stateRef.current.viewportMode !== 'follow') return;
             var r = stage.getBoundingClientRect();
             var w = Math.round(r.width);
             var h2 = Math.round(r.height);
@@ -542,7 +726,9 @@ window.__ModuleLoader__.load({
             }
             if (Math.abs(w - last.w) < 8 && Math.abs(h2 - last.h) < 8) return;
             lastFollowRef.current = { w: w, h: h2 };
-            send({ type: 'viewport', mode: 'follow', width: w, height: h2 });
+            var curDpr2 = clientDpr();
+            dprSyncedRef.current = curDpr2;
+            send({ type: 'viewport', mode: 'follow', width: w, height: h2, dpr: curDpr2 });
           }, 280);
         });
         ro.observe(stage);
@@ -551,6 +737,42 @@ window.__ModuleLoader__.load({
           ro.disconnect();
         };
       }, []);
+
+      // Report real pixel positions of external placeholder buttons so AI snapshot/act & cursor align 1:1 with user view
+      useEffect(function () {
+        if (st.source !== 'external' || st.available || !st.connected) return;
+        var stage = stageRef.current;
+        if (!stage) return;
+        var report = function () {
+          var sr = stage.getBoundingClientRect();
+          var w = Math.round(sr.width);
+          var h2 = Math.round(sr.height);
+          if (w <= 0 || h2 <= 0) return;
+          var buttons = {};
+          var nodes = stage.querySelectorAll('[data-dsh-ext-action]');
+          for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            var key = el.getAttribute('data-dsh-ext-action');
+            if (!key) continue;
+            var br = el.getBoundingClientRect();
+            if (br.width <= 0 || br.height <= 0) continue;
+            buttons[key] = {
+              x: Math.round(br.left - sr.left),
+              y: Math.round(br.top - sr.top),
+              w: Math.round(br.width),
+              h: Math.round(br.height)
+            };
+          }
+          send({ type: 'ext-placeholder-layout', width: w, height: h2, buttons: buttons });
+        };
+        var rafId = requestAnimationFrame(report);
+        var ro2 = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(report) : null;
+        if (ro2) ro2.observe(stage);
+        return function () {
+          cancelAnimationFrame(rafId);
+          if (ro2) ro2.disconnect();
+        };
+      }, [st.source, st.available, st.unavailableReason, st.connected]);
 
       function mapCanvasCoords(e) {
         var canvas = canvasRef.current;
@@ -705,21 +927,129 @@ window.__ModuleLoader__.load({
       }
 
       function setMode(mode) {
+        var curDpr3 = clientDpr();
+        dprSyncedRef.current = curDpr3;
         if (mode === 'follow' && stageRef.current) {
           var r = stageRef.current.getBoundingClientRect();
-          send({ type: 'viewport', mode: 'follow', width: Math.round(r.width) || 960, height: Math.round(r.height) || 760 });
+          send({ type: 'viewport', mode: 'follow', width: Math.round(r.width) || 960, height: Math.round(r.height) || 760, dpr: curDpr3 });
         } else {
-          send({ type: 'viewport', mode: mode });
+          send({ type: 'viewport', mode: mode, dpr: curDpr3 });
         }
+      }
+
+      function triggerFilePicker() {
+        var inp = fileInputRef.current;
+        if (!inp || !fileChooserRef.current) return;
+        inp.value = '';
+        try { inp.click(); } catch (err) {}
+      }
+
+      function cancelFilePicker() {
+        var req = fileChooserRef.current;
+        setFileChooser(null);
+        if (req && req.requestId) {
+          send({ type: 'filechooser-cancel', requestId: req.requestId });
+        }
+      }
+
+      function onFileInputChange(e) {
+        var req = fileChooserRef.current;
+        if (!req || !req.requestId) return;
+        var fileList = e && e.target && e.target.files ? Array.prototype.slice.call(e.target.files) : [];
+        if (e && e.target) e.target.value = '';
+        if (!fileList.length) {
+          cancelFilePicker();
+          return;
+        }
+        var totalSize = 0;
+        for (var i = 0; i < fileList.length; i++) totalSize += (fileList[i].size || 0);
+        if (totalSize > 45 * 1024 * 1024) {
+          setFileChooser(function (prev) {
+            return prev ? Object.assign({}, prev, { error: '所选文件总大小超过 45MB 限制，请重新选择' }) : null;
+          });
+          return;
+        }
+        setFileChooser(function (prev) {
+          return prev ? Object.assign({}, prev, { uploading: true, error: '' }) : null;
+        });
+        Promise.all(fileList.map(function (f) {
+          return f.arrayBuffer().then(function (buf) {
+            return { name: f.name || 'upload.bin', dataBase64: arrayBufferToBase64(buf) };
+          });
+        })).then(function (payloadFiles) {
+          send({ type: 'filechooser-submit', requestId: req.requestId, files: payloadFiles });
+        }).catch(function () {
+          setFileChooser(function (prev) {
+            return prev ? Object.assign({}, prev, { uploading: false, error: '读取本地文件失败，请重试' }) : null;
+          });
+        });
       }
 
       useEffect(function () { ensureStyles(); }, []);
 
+      useEffect(function () {
+        var inp = fileInputRef.current;
+        if (!inp) return;
+        function handleNativeCancel() {
+          var req = fileChooserRef.current;
+          if (!req || !req.requestId || req.uploading) return;
+          setFileChooser(null);
+          send({ type: 'filechooser-cancel', requestId: req.requestId });
+        }
+        inp.addEventListener('cancel', handleNativeCancel);
+        return function () { inp.removeEventListener('cancel', handleNativeCancel); };
+      }, []);
+
+      var isExternal = st.source === 'external';
+      var connectedExtTabs = [];
+      if (Array.isArray(st.externalBrowsers)) {
+        for (var bi = 0; bi < st.externalBrowsers.length; bi++) {
+          var b = st.externalBrowsers[bi];
+          if (b && b.connected && Array.isArray(b.tabs)) {
+            for (var ti = 0; ti < b.tabs.length; ti++) {
+              connectedExtTabs.push(b.tabs[ti]);
+            }
+          }
+        }
+      }
+      var vpText = Math.round(Number(st.viewport && st.viewport.width) || 0) + '×' + Math.round(Number(st.viewport && st.viewport.height) || 0);
       var statusText = !st.connected
         ? '连接中…'
-        : st.running
-          ? (st.viewport.width + '×' + st.viewport.height)
-          : '未启动';
+        : isExternal
+          ? (st.available ? vpText : (st.unavailableReason === 'bg_tab' ? '后台' : st.unavailableReason === 'minimized' ? '已最小化' : st.unavailableReason === 'tab_closed' ? '已关闭' : '已断开'))
+          : st.running
+            ? vpText
+            : '未启动';
+
+      var extUnavailCopy = (function () {
+        var r = st.unavailableReason || 'bg_tab';
+        if (r === 'minimized') {
+          return {
+            title: '真实浏览器窗口已最小化',
+            desc: '该标签页所属 Chrome 窗口已最小化，画面与操作已暂停，不会自动拉起你的窗口。',
+            canFocus: true
+          };
+        }
+        if (r === 'extension_disconnected') {
+          return {
+            title: '真实浏览器扩展已断开',
+            desc: 'Chrome 中继扩展已关闭或断开连接。请确认扩展总开关已开启，或切换到内置浏览器。',
+            canFocus: false
+          };
+        }
+        if (r === 'tab_closed') {
+          return {
+            title: '真实浏览器标签页已关闭',
+            desc: '该 Chrome 标签页已被关闭，当前仅保留侧边栏占位页。',
+            canFocus: false
+          };
+        }
+        return {
+          title: '真实浏览器标签页在后台',
+          desc: '该标签页已切到 Chrome 后台，画面与操作已暂停，不会自动抢占你的前台焦点。',
+          canFocus: true
+        };
+      })();
 
       return h('div', {
         style: {
@@ -727,6 +1057,7 @@ window.__ModuleLoader__.load({
           flexDirection: 'column',
           height: '100%',
           width: '100%',
+          position: 'relative',
           overflow: 'hidden',
           background: 'var(--bg, transparent)',
           color: 'var(--fg, inherit)',
@@ -752,11 +1083,28 @@ window.__ModuleLoader__.load({
               onChange: function (e) { setUrlInput(e.target.value); }
             })
           ),
-          h('div', { className: 'dsh-ab-seg' },
-            h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'follow' ? ' active' : ''), onClick: function () { setMode('follow'); } }, '跟随'),
-            h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'desktop' ? ' active' : ''), onClick: function () { setMode('desktop'); } }, '桌面'),
-            h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'mobile' ? ' active' : ''), onClick: function () { setMode('mobile'); } }, '手机')
-          ),
+          h('button', {
+            type: 'button',
+            className: 'dsh-ab-btn' + (st.muted === false ? ' active' : ''),
+            style: { width: '26px', padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' },
+            'aria-label': st.muted === false ? '静音' : '恢复声音',
+            'aria-pressed': st.muted === false ? 'false' : 'true',
+            title: st.muted === false ? '声音已开启 · 点击静音' : '当前已静音 · 点击恢复声音',
+            onClick: function () { send({ type: 'set-muted', muted: st.muted === false }); }
+          }, MuteIcon(st.muted !== false)),
+          isExternal
+            ? h('span', { className: 'dsh-ab-ext-badge', title: '真实浏览器页面：保持原生比例，不修改 Chrome 窗口尺寸' }, '真实浏览器')
+            : h('div', { className: 'dsh-ab-seg' },
+                h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'follow' ? ' active' : ''), onClick: function () { setMode('follow'); } }, '跟随'),
+                h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'desktop' ? ' active' : ''), onClick: function () { setMode('desktop'); } }, '桌面'),
+                h('button', { type: 'button', className: 'dsh-ab-btn' + (st.viewportMode === 'mobile' ? ' active' : ''), onClick: function () { setMode('mobile'); } }, '手机')
+              ),
+          connectedExtTabs.length > 0 ? h('button', {
+            type: 'button',
+            className: 'dsh-ab-btn' + (extMenuOpen ? ' active' : ''),
+            title: '选择已连接的真实 Chrome 标签页在侧边栏中打开',
+            onClick: function () { setExtMenuOpen(function (v) { return !v; }); }
+          }, '真实页(' + connectedExtTabs.length + ')') : null,
           // 「中断控制」只在 AI 接管中的标签页出现；自由页完全不渲染这个按钮。
           st.aiControlled ? h('button', {
             type: 'button',
@@ -775,6 +1123,27 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-ab-pill' }, statusText)
         ),
 
+        extMenuOpen && connectedExtTabs.length > 0 ? h('div', { className: 'dsh-ab-ext-menu' },
+          connectedExtTabs.map(function (et) {
+            return h('button', {
+              key: et.pageId,
+              type: 'button',
+              className: 'dsh-ab-ext-item',
+              onClick: function () {
+                setExtMenuOpen(false);
+                send({ type: 'ext-open-tab', pageId: et.pageId });
+              }
+            },
+              h('span', { style: { fontWeight: 600, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                (et.visibility === 'VISIBLE' ? '● ' : '○ ') + (et.title || et.url || et.pageId)
+              ),
+              h('span', { style: { fontSize: '11px', opacity: 0.65, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                (et.visibility || 'BG_TAB') + ' · ' + (et.url || '')
+              )
+            );
+          })
+        ) : null,
+
         st.error ? h('div', {
           style: {
             padding: '5px 10px',
@@ -784,6 +1153,39 @@ window.__ModuleLoader__.load({
             borderBottom: '1px solid rgba(220,38,38,.25)'
           }
         }, st.error) : null,
+
+        (fileChooser && (!fileChooser.autoOpened || fileChooser.uploading || fileChooser.error)) ? h('div', { className: 'dsh-ab-fcbar' },
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            fileChooser.error
+              ? fileChooser.error
+              : (fileChooser.uploading
+                ? '正在传入所选文件到网页…'
+                : ('网页请求选择本地文件' + (fileChooser.multiple ? '（可多选）' : '')))
+          ),
+          h('div', { className: 'dsh-ab-fcbar-actions' },
+            h('button', {
+              type: 'button',
+              className: 'dsh-ab-btn dsh-ab-fcbar-primary',
+              disabled: !!fileChooser.uploading,
+              onClick: triggerFilePicker
+            }, fileChooser.uploading ? '传输中…' : '选择本地文件'),
+            h('button', {
+              type: 'button',
+              className: 'dsh-ab-btn',
+              disabled: !!fileChooser.uploading,
+              onClick: cancelFilePicker
+            }, '取消')
+          )
+        ) : null,
+
+        h('input', {
+          ref: fileInputRef,
+          type: 'file',
+          multiple: !!(fileChooser && fileChooser.multiple),
+          accept: (fileChooser && fileChooser.accept) ? fileChooser.accept : undefined,
+          onChange: onFileInputChange,
+          style: { display: 'none' }
+        }),
 
         // Main stage
         h('div', {
@@ -799,7 +1201,24 @@ window.__ModuleLoader__.load({
             background: 'rgba(128,128,128,.06)'
           }
         },
-          !st.running ? h('div', {
+          (isExternal && !st.available) ? h('div', { className: 'dsh-ab-ext-card' },
+            h('div', { style: { fontSize: '14px', fontWeight: 600 } }, extUnavailCopy.title),
+            h('div', { style: { fontSize: '12px', opacity: 0.78, lineHeight: 1.5 } }, extUnavailCopy.desc),
+            h('div', { className: 'dsh-ab-ext-actions' },
+              extUnavailCopy.canFocus ? h('button', {
+                type: 'button',
+                'data-dsh-ext-action': 'focus_foreground',
+                className: 'dsh-ab-btn dsh-ab-fcbar-primary',
+                onClick: function () { send({ type: 'ext-focus-foreground' }); }
+              }, '切回前台') : null,
+              h('button', {
+                type: 'button',
+                'data-dsh-ext-action': 'close_tab',
+                className: 'dsh-ab-btn',
+                onClick: function () { send({ type: 'ext-close-placeholder' }); }
+              }, '关闭此标签页')
+            )
+          ) : !st.running ? h('div', {
             style: {
               textAlign: 'center',
               padding: '24px',
@@ -820,8 +1239,8 @@ window.__ModuleLoader__.load({
           ) : h('div', {
             className: 'dsh-ab-stage-wrap',
             style: {
-              width: st.viewportMode === 'follow' ? '100%' : 'auto',
-              height: st.viewportMode === 'follow' ? '100%' : 'auto'
+              width: (!isExternal && st.viewportMode === 'follow') ? '100%' : 'auto',
+              height: (!isExternal && st.viewportMode === 'follow') ? '100%' : 'auto'
             }
           },
             h('textarea', {
@@ -874,13 +1293,13 @@ window.__ModuleLoader__.load({
                 display: 'block',
                 maxWidth: '100%',
                 maxHeight: '100%',
-                width: st.viewportMode === 'follow' ? '100%' : 'auto',
-                height: st.viewportMode === 'follow' ? '100%' : 'auto',
+                width: (!isExternal && st.viewportMode === 'follow') ? '100%' : 'auto',
+                height: (!isExternal && st.viewportMode === 'follow') ? '100%' : 'auto',
                 objectFit: 'contain',
                 outline: 'none',
                 cursor: pickMode ? 'crosshair' : (st.aiControlled ? 'default' : 'pointer'),
-                boxShadow: st.viewportMode === 'follow' ? 'none' : '0 8px 28px rgba(0,0,0,.18)',
-                borderRadius: st.viewportMode === 'follow' ? '0' : '6px'
+                boxShadow: (!isExternal && st.viewportMode === 'follow') ? 'none' : '0 8px 28px rgba(0,0,0,.18)',
+                borderRadius: (!isExternal && st.viewportMode === 'follow') ? '0' : '6px'
               }
             }),
             (function () {
@@ -928,7 +1347,38 @@ window.__ModuleLoader__.load({
                   : h('span', { className: 'dsh-ab-tag-text' }, cursor.label)
               ) : null
             ) : null
-          )
+          ),
+          (isExternal && !st.available && cursor.visible && st.aiControlled) ? (function () {
+            var stageW = (stageRef.current && stageRef.current.clientWidth) || 800;
+            var isFlip = cursor.x > stageW * 0.65;
+            return h('div', {
+              className: 'dsh-ab-cursor' + (isFlip ? ' flip' : ''),
+              style: {
+                left: Math.round(cursor.x) + 'px',
+                top: Math.round(cursor.y) + 'px',
+                opacity: cursor.visible ? 1 : 0,
+                zIndex: 60,
+                transform: cursor.mode === 'pointer'
+                  ? (isFlip ? 'translate(calc(-100% + 4px), -2px)' : 'translate(-4px, -2px)')
+                  : undefined
+              }
+            },
+              cursor.mode === 'pointer'
+                ? h('span', { className: 'dsh-ab-pointer' },
+                    PointerIcon(),
+                    cursor.rippleKey > 0 ? h('span', { key: cursor.rippleKey, className: 'dsh-ab-ripple', style: { left: '-10px', top: '-10px' } }) : null
+                  )
+                : h('span', { className: 'dsh-ab-reticle' },
+                    h('i', null), h('i', null), h('i', null), h('i', null),
+                    cursor.rippleKey > 0 ? h('span', { key: cursor.rippleKey, className: 'dsh-ab-ripple' }) : null
+                  ),
+              cursor.label ? h('span', { className: 'dsh-ab-tag' },
+                TextShimmer
+                  ? h(TextShimmer, { active: true }, cursor.label)
+                  : h('span', { className: 'dsh-ab-tag-text' }, cursor.label)
+              ) : null
+            );
+          })() : null
         )
       );
     }
@@ -944,12 +1394,13 @@ window.__ModuleLoader__.load({
       var tab = info && info.tab ? info.tab : null;
       var parsed = tab ? parseResourceAddress(tab.contentId) : null;
       var pid = parsed ? parsed.pageId : '';
+      var isExternal = pid.indexOf('ext:') === 0;
       var live = useAiPageState(pid);
       // 槽位容器是 display:contents，这里自己成为 flex 容器：顺序固定为「标识 → 标题」。
       // 标识必须在标题左侧，右侧容易被关闭按钮 × 或省略号盖住。
       // 内联 SVG：path 上的 fill 直接写死 #f59e0b，不依赖 currentColor / 主题变量；
       // 父级不设 overflow:hidden / mask，避免把 13px 的标识裁掉（标题文字自己才做省略）。
-      var titleText = live.title || (tab && tab.title) || 'AI 浏览器';
+      var titleText = live.title || (tab && tab.title) || (isExternal ? '真实浏览器' : 'AI 浏览器');
       return h('span', {
         style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, maxWidth: '100%' }
       },
@@ -969,9 +1420,41 @@ window.__ModuleLoader__.load({
           h('title', null, 'AI 接管中'),
           h('path', { d: 'M8 1.4l1.85 4.55L14.6 8 9.85 9.85 8 14.6 6.15 9.85 1.4 8l4.75-2.05z', fill: '#f59e0b' })
         )) : null,
+        isExternal ? h('span', {
+          title: '真实浏览器标签页',
+          'aria-label': '真实浏览器标签页',
+          style: {
+            display: 'inline-block',
+            width: '7px',
+            height: '7px',
+            borderRadius: '50%',
+            background: '#10b981',
+            flex: '0 0 auto'
+          }
+        }) : null,
         h('span', {
           style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }
         }, titleText)
+      );
+    }
+
+    function ExternalBrowserTabTitle() {
+      return h('span', {
+        style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, maxWidth: '100%' }
+      },
+        h('span', {
+          style: {
+            display: 'inline-block',
+            width: '7px',
+            height: '7px',
+            borderRadius: '50%',
+            background: '#10b981',
+            flex: '0 0 auto'
+          }
+        }),
+        h('span', {
+          style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }
+        }, '真实浏览器')
       );
     }
 
@@ -1137,6 +1620,542 @@ window.__ModuleLoader__.load({
       });
     }
 
+    // =========================================================================
+    // 真实浏览器侧边栏入口（不启动无头 Chromium；支持原生 sidebarRight 与 betterSidebar 多开）
+    // =========================================================================
+
+    function flattenExternalTabs(browsers) {
+      var list = [];
+      var arr = Array.isArray(browsers) ? browsers : [];
+      for (var i = 0; i < arr.length; i++) {
+        var b = arr[i];
+        var tabs = Array.isArray(b && b.tabs) ? b.tabs : [];
+        for (var j = 0; j < tabs.length; j++) {
+          var t = tabs[j];
+          if (!t || !t.pageId) continue;
+          list.push({
+            instanceId: b.instanceId || '',
+            pageId: String(t.pageId),
+            title: String(t.title || ''),
+            url: String(t.url || ''),
+            visibility: String(t.visibility || 'BG_TAB')
+          });
+        }
+      }
+      var rank = { VISIBLE: 0, BG_TAB: 1, MINIMIZED: 2, CLOSED: 3 };
+      list.sort(function (a, b) {
+        var ra = rank[a.visibility] != null ? rank[a.visibility] : 9;
+        var rb = rank[b.visibility] != null ? rank[b.visibility] : 9;
+        if (ra !== rb) return ra - rb;
+        return a.pageId.localeCompare(b.pageId);
+      });
+      return list;
+    }
+
+    function ExternalBrowserPickerView(props) {
+      var visible = props.visible !== false;
+      var openedSet = props.openedPageIds || {};
+      var infoState = useState({ loading: true, error: '', dir: '', exists: false, version: '', connectedCount: 0, tabs: [] });
+      var info = infoState[0];
+      var setInfo = infoState[1];
+      var copiedState = useState(false);
+      var copied = copiedState[0];
+      var setCopied = copiedState[1];
+      var noteState = useState('');
+      var note = noteState[0];
+      var setNote = noteState[1];
+
+      function fetchInfo(manual) {
+        if (manual) setNote('');
+        window.fetch(buildHttpUrl('/ai-browser/extension/info'), { credentials: 'same-origin', cache: 'no-store' })
+          .then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+          })
+          .then(function (data) {
+            setInfo({
+              loading: false,
+              error: '',
+              dir: String((data && data.dir) || ''),
+              exists: !!(data && data.exists),
+              version: String((data && data.version) || ''),
+              connectedCount: Number((data && data.connectedCount) || 0),
+              tabs: flattenExternalTabs(data && data.externalBrowsers)
+            });
+          })
+          .catch(function (err) {
+            setInfo(function (prev) {
+              return Object.assign({}, prev, { loading: false, error: String((err && err.message) || err) });
+            });
+          });
+      }
+
+      useEffect(function () {
+        if (!visible) return;
+        fetchInfo(false);
+        var id = window.setInterval(function () { fetchInfo(false); }, 2500);
+        return function () { window.clearInterval(id); };
+      }, [visible]);
+
+      function onCopyDir() {
+        copyTextToClipboard(info.dir, function () {
+          setCopied(true);
+          window.setTimeout(function () { setCopied(false); }, 1500);
+        });
+      }
+
+      function onRevealDir() {
+        setNote('正在打开扩展目录…');
+        window.fetch(buildHttpUrl('/ai-browser/extension/reveal'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'x-dsh-ai-browser-reveal': '1' }
+        })
+          .then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+          })
+          .then(function (body) {
+            setNote(body && body.ok ? '已在文件管理器中打开目录' : '打开目录失败');
+          })
+          .catch(function (err) {
+            setNote('打开失败：' + String((err && err.message) || err));
+          });
+      }
+
+      var connected = info.connectedCount > 0;
+      var visLabel = function (v) {
+        if (v === 'VISIBLE') return { text: '前台可见', color: '#10b981' };
+        if (v === 'MINIMIZED') return { text: '已最小化', color: '#f59e0b' };
+        return { text: '后台标签页', color: '#94a3b8' };
+      };
+
+      return h('div', {
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          height: '100%',
+          width: '100%',
+          overflow: 'hidden',
+          background: 'var(--dsw-alias-bg-layer-0, transparent)',
+          color: 'var(--dsw-alias-label-primary, inherit)'
+        }
+      },
+        h('div', {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            padding: '10px 14px',
+            borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.1))',
+            flexShrink: 0
+          }
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 } },
+            h('span', { style: { fontWeight: 600, fontSize: '13px' } }, '真实浏览器'),
+            h('span', {
+              style: {
+                fontSize: '11px',
+                padding: '2px 8px',
+                borderRadius: '99px',
+                background: connected ? 'rgba(16,185,129,.18)' : 'rgba(148,163,184,.16)',
+                color: connected ? '#34d399' : 'var(--dsw-alias-label-secondary, #94a3b8)'
+              }
+            }, info.loading ? '检测中…' : (connected ? ('已连接 · ' + info.tabs.length + ' 个标签页') : '未连接'))
+          ),
+          h('button', {
+            type: 'button',
+            className: 'dsh-ab-btn',
+            onClick: function () { fetchInfo(true); }
+          }, '刷新列表')
+        ),
+
+        h('div', {
+          style: {
+            flex: '1 1 auto',
+            overflow: 'auto',
+            padding: '14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px'
+          }
+        },
+          info.error ? h('div', {
+            style: { fontSize: '12px', color: '#ef4444', padding: '8px 10px', borderRadius: '8px', background: 'rgba(239,68,68,.1)' }
+          }, '读取扩展状态失败：' + info.error) : null,
+
+          !connected && !info.loading ? h('div', {
+            style: {
+              margin: 'auto',
+              maxWidth: '420px',
+              width: '100%',
+              padding: '18px',
+              borderRadius: '10px',
+              border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.12))',
+              background: 'var(--dsw-alias-bg-layer-1, rgba(255,255,255,.03))',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px'
+            }
+          },
+            h('div', { style: { fontSize: '14px', fontWeight: 600 } }, '未检测到已开启的 Chrome 中继扩展'),
+            h('div', { style: { fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary, #94a3b8)' } },
+              '在 Chrome 加载「DSH AI Browser Relay」后，点击浏览器工具栏扩展图标打开总开关即可自动连接本机 DSH。不用时关闭总开关即可完全静默，无需卸载扩展。'
+            ),
+            info.dir ? h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+              h('input', {
+                value: info.dir,
+                readOnly: true,
+                onFocus: function (e) { e.target.select(); },
+                style: {
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                  height: '28px',
+                  padding: '0 8px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.14))',
+                  background: 'var(--dsw-alias-bg-layer-0, rgba(0,0,0,.15))',
+                  color: 'inherit',
+                  fontSize: '11px'
+                }
+              }),
+              h('button', { type: 'button', className: 'dsh-ab-btn', onClick: onCopyDir }, copied ? '已复制' : '复制路径'),
+              h('button', { type: 'button', className: 'dsh-ab-btn', onClick: onRevealDir }, '打开文件夹')
+            ) : null,
+            h('ol', {
+              style: { margin: '2px 0 0', paddingLeft: '18px', fontSize: '12px', lineHeight: 1.65, color: 'var(--dsw-alias-label-secondary, #94a3b8)' }
+            },
+              h('li', null, '打开 chrome://extensions 并开启右上角「开发者模式」'),
+              h('li', null, '点击「加载已解压的扩展程序」，选择上面的 extension-relay 目录'),
+              h('li', null, '点击 Chrome 工具栏扩展图标，打开右上角总开关')
+            ),
+            note ? h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #94a3b8)' } }, note) : null
+          ) : null,
+
+          connected && info.tabs.length === 0 ? h('div', {
+            style: { margin: 'auto', textAlign: 'center', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #94a3b8)' }
+          }, '扩展已连接，但当前 Chrome 中没有可中继的网页标签页（http/https/file）。请先在 Chrome 打开一个网页后点击刷新。') : null,
+
+          connected && info.tabs.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #94a3b8)', marginBottom: '2px' } },
+              '点击下方任意真实 Chrome 标签页在当前侧边栏打开；如需同时看多个页面，再次点击侧边栏「+ → 真实浏览器」即可多开。'
+            ),
+            info.tabs.map(function (et) {
+              var vl = visLabel(et.visibility);
+              var alreadyOpen = !!openedSet[et.pageId];
+              return h('button', {
+                key: et.pageId,
+                type: 'button',
+                onClick: function () {
+                  if (typeof props.onSelectTab === 'function') props.onSelectTab(et.pageId);
+                },
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px',
+                  width: '100%',
+                  textAlign: 'left',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.12))',
+                  background: 'var(--dsw-alias-bg-layer-1, rgba(255,255,255,.03))',
+                  color: 'inherit',
+                  cursor: 'pointer',
+                  font: 'inherit'
+                }
+              },
+                h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' } },
+                  h('span', {
+                    style: { fontSize: '13px', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }
+                  }, et.title || et.url || et.pageId),
+                  h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 } },
+                    alreadyOpen ? h('span', {
+                      style: { fontSize: '10px', padding: '1px 6px', borderRadius: '99px', background: 'rgba(59,130,246,.18)', color: '#60a5fa' }
+                    }, '已在侧栏') : null,
+                    h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: vl.color } },
+                      h('span', { style: { width: '6px', height: '6px', borderRadius: '50%', background: vl.color } }),
+                      vl.text
+                    )
+                  )
+                ),
+                h('div', {
+                  style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #94a3b8)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', width: '100%' }
+                }, et.url || et.pageId)
+              );
+            })
+          ) : null
+        )
+      );
+    }
+
+    function ExternalBrowserPickerBody(props) {
+      ensureStyles();
+      var useInfo = props.useTabInfo;
+      if (!useInfo) {
+        try {
+          var srPkg = require('@deepseek-ai/dsh-client-ui-sidebar-right');
+          if (srPkg && srPkg.useTabInfo) useInfo = srPkg.useTabInfo;
+        } catch (e) {}
+      }
+      var info = typeof useInfo === 'function' ? useInfo() : null;
+      var tab = info && info.tab ? info.tab : null;
+      var sr = props.ctx && typeof props.ctx.get === 'function' ? props.ctx.get('sidebarRight') : null;
+      var betterSidebar = props.ctx && typeof props.ctx.get === 'function' ? props.ctx.get('betterSidebar') : null;
+      var sid = resolveNativeSessionId(null, tab, sr, betterSidebar);
+      var vis = tab ? (tab.visible !== false) : true;
+
+      var openedMap = {};
+      try {
+        var rows = sr && sr.openTabs && typeof sr.openTabs.getSnapshot === 'function' ? sr.openTabs.getSnapshot() : [];
+        for (var i = 0; i < rows.length; i++) {
+          var r = rows[i];
+          if (!r || (sid && r.sessionId !== sid)) continue;
+          var parsed = parseResourceAddress(r.contentId);
+          if (parsed && parsed.pageId && parsed.pageId.indexOf('ext:') === 0) {
+            openedMap[parsed.pageId] = r.tabId;
+          }
+        }
+      } catch (e) {}
+
+      function handleSelect(extPageId) {
+        var targetSid = sid || resolveNativeSessionId(null, tab, sr, betterSidebar) || '__default__';
+        var addr = makeResourceAddress(targetSid, extPageId);
+        // 若该真实标签页已经在当前会话的侧边栏里打开，直接切过去并关掉当前选择器标签页
+        if (openedMap[extPageId] && sr && typeof sr.openResource === 'function') {
+          try {
+            sr.openResource(addr, { revealIfOpened: true });
+            if (tab && tab.id && typeof sr.close === 'function') sr.close(tab.id);
+            return;
+          } catch (e) {}
+        }
+        if (tab && tab.actions && typeof tab.actions.openResource === 'function') {
+          try {
+            tab.actions.openResource(addr, { replaceTab: true });
+            return;
+          } catch (e) {}
+        }
+        if (sr && typeof sr.openResource === 'function') {
+          try {
+            sr.openResource(addr, { replaceTab: tab ? tab.id : undefined, revealIfOpened: true });
+          } catch (e) {}
+        }
+      }
+
+      return h(ExternalBrowserPickerView, {
+        visible: vis,
+        openedPageIds: openedMap,
+        onSelectTab: handleSelect
+      });
+    }
+
+    function ExternalBrowserBetterTab(props) {
+      ensureStyles();
+      var initPid = (props.tab && props.tab.meta && props.tab.meta.pageId) ? String(props.tab.meta.pageId) : '';
+      var selState = useState(initPid);
+      var selectedPid = selState[0];
+      var setSelectedPid = selState[1];
+
+      if (selectedPid) {
+        var mergedTab = Object.assign({}, props.tab || {}, {
+          meta: Object.assign({}, (props.tab && props.tab.meta) || {}, { pageId: selectedPid })
+        });
+        return h(AiBrowserTab, Object.assign({}, props, {
+          tab: mergedTab,
+          pageId: selectedPid,
+          isResource: false
+        }));
+      }
+
+      return h(ExternalBrowserPickerView, {
+        visible: props.visible !== false,
+        openedPageIds: {},
+        onSelectTab: function (extPageId) {
+          if (props.tab) {
+            if (!props.tab.meta) props.tab.meta = {};
+            props.tab.meta.pageId = extPageId;
+          }
+          setSelectedPid(extPageId);
+        }
+      });
+    }
+
+    // =========================================================================
+    // 插件详情页扩展安装与状态卡片（Settings -> Plugins -> dsh-ai-browser）
+    // =========================================================================
+
+    var EXT_SETTINGS_ENTRY = { name: 'plugins.detail.section', id: 'ai-browser-extension', order: 100 };
+    var EXT_SETTINGS_CSS = [
+      '.dshab-ext{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px}',
+      '.dshab-ext-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.dshab-ext-title{margin:0;font-size:14px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary)}',
+      '.dshab-ext-pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border-radius:99px;background:var(--dsw-alias-interactive-bg);color:var(--dsw-alias-label-secondary);font:var(--dsw-font-xxs-12)}',
+      '.dshab-ext-pill-on{background:rgba(16,185,129,.16);color:#10b981}',
+      '.dshab-ext-line{margin:0;font:var(--dsw-font-xxs-12);color:var(--dsw-alias-label-secondary);line-height:1.6}',
+      '.dshab-ext-ver{font:var(--dsw-font-xxs-12);color:var(--dsw-alias-label-tertiary)}',
+      '.dshab-ext-row{display:flex;align-items:center;gap:8px}',
+      '.dshab-ext-path{flex:1 1 auto;min-width:0;height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:var(--dsw-font-xxs-12)}',
+      '.dshab-ext-btn{flex:none;height:28px;padding:0 12px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-interactive-bg);color:var(--dsw-alias-label-primary);font:var(--dsw-font-xxs-12)}',
+      '.dshab-ext-btn:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.dshab-ext-steps{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font:var(--dsw-font-xxs-12);color:var(--dsw-alias-label-secondary);line-height:1.6}',
+      '.dshab-ext-hint{font:var(--dsw-font-xxs-12);color:var(--dsw-alias-label-tertiary);line-height:1.6}',
+      '.dshab-ext-note{font:var(--dsw-font-xxs-12);color:var(--dsw-alias-label-secondary)}',
+      '.dshab-ext-bad{font:var(--dsw-font-xxs-12);color:var(--dsw-alias-state-error-primary,#ef4444)}'
+    ].join('');
+
+    function extensionSubjectMatch(subject) {
+      return subject !== null && typeof subject === 'object'
+        && subject.kind === 'bundle'
+        && subject.pkg !== null && typeof subject.pkg === 'object'
+        && subject.pkg.name === 'dsh-ai-browser';
+    }
+
+    function ExtensionSettingsCard(props) {
+      var matched = extensionSubjectMatch(props && props.subject);
+      var infoState = useState({ phase: 'loading', dir: '', exists: false, version: '', connectedCount: 0, tabCount: 0, error: '' });
+      var info = infoState[0];
+      var setInfo = infoState[1];
+      var copiedState = useState(false);
+      var copied = copiedState[0];
+      var setCopied = copiedState[1];
+      var noteState = useState('');
+      var note = noteState[0];
+      var setNote = noteState[1];
+
+      function refreshInfo() {
+        window.fetch(buildHttpUrl('/ai-browser/extension/info'), { credentials: 'same-origin', cache: 'no-store' })
+          .then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+          })
+          .then(function (data) {
+            setInfo({
+              phase: 'ready',
+              dir: String((data && data.dir) || ''),
+              exists: !!(data && data.exists),
+              version: String((data && data.version) || ''),
+              connectedCount: Number((data && data.connectedCount) || 0),
+              tabCount: Number((data && data.tabCount) || 0),
+              error: ''
+            });
+          })
+          .catch(function (err) {
+            setInfo(function (prev) {
+              return Object.assign({}, prev, { phase: 'error', error: String((err && err.message) || err) });
+            });
+          });
+      }
+
+      useEffect(function () {
+        if (!matched) return;
+        refreshInfo();
+        var timer = window.setInterval(refreshInfo, 5000);
+        return function () { window.clearInterval(timer); };
+      }, [matched]);
+
+      if (!matched) return null;
+
+      function copyDir() {
+        copyTextToClipboard(info.dir, function () {
+          setCopied(true);
+          window.setTimeout(function () { setCopied(false); }, 1600);
+        });
+      }
+
+      function revealDir() {
+        setNote('正在打开文件夹…');
+        window.fetch(buildHttpUrl('/ai-browser/extension/reveal'), {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'x-dsh-ai-browser-reveal': '1' }
+        })
+          .then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+          })
+          .then(function (body) {
+            setNote(body && body.ok ? ('已打开：' + String(body.dir || '')) : '打开失败');
+          })
+          .catch(function (err) {
+            setNote('打开失败：' + String((err && err.message) || err));
+          });
+      }
+
+      var connected = info.connectedCount > 0;
+      var pathValue = info.dir ? info.dir : (info.phase === 'error' ? '（读取失败）' : '读取中…');
+
+      return h('div', { className: 'dshab-ext', 'data-dsh-ai-browser-extension': 'relay' },
+        h('div', { className: 'dshab-ext-head' },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h('div', { className: 'dshab-ext-title' }, '真实浏览器中继扩展（DSH AI Browser Relay）'),
+            h('span', { className: 'dshab-ext-pill' + (connected ? ' dshab-ext-pill-on' : '') },
+              info.phase === 'loading' ? '检测中…' : (connected ? ('已连接 · ' + info.tabCount + ' 个标签页') : '未连接')
+            )
+          ),
+          h('button', { type: 'button', className: 'dshab-ext-btn', onClick: refreshInfo }, '刷新状态')
+        ),
+        h('p', { className: 'dshab-ext-line' },
+          '把本机真实 Chrome 标签页安全中继到 DSH 侧边栏（支持「+ → 真实浏览器」多开预览与 AI 按需接管）。扩展默认关闭且按需附着，无常驻调试黄条；不用时在 Chrome 工具栏关闭总开关即可完全静默，无需卸载。'
+        ),
+        h('div', { className: 'dshab-ext-ver' },
+          info.version ? ('扩展版本 ' + info.version + ' · 仅本地环回 127.0.0.1 通信') : '仅本地环回 127.0.0.1 通信'
+        ),
+        h('div', { className: 'dshab-ext-row' },
+          h('input', {
+            className: 'dshab-ext-path',
+            value: pathValue,
+            readOnly: true,
+            'aria-label': 'DSH AI Browser Relay 扩展安装目录',
+            onFocus: function (e) { e.target.select(); }
+          }),
+          h('button', { type: 'button', className: 'dshab-ext-btn', onClick: copyDir }, copied ? '已复制' : '复制路径'),
+          h('button', { type: 'button', className: 'dshab-ext-btn', onClick: revealDir }, '打开文件夹')
+        ),
+        h('ol', { className: 'dshab-ext-steps' },
+          h('li', null, '打开 chrome://extensions'),
+          h('li', null, '打开右上角的「开发者模式」'),
+          h('li', null, '点「加载已解压的扩展程序」，选择上面这个目录；随后点 Chrome 工具栏图标打开总开关即可自动连接')
+        ),
+        h('div', { className: 'dshab-ext-hint' },
+          '插件换目录（重装、换实例）后，需要回到 chrome://extensions 点一次刷新或重新加载，否则浏览器里跑的仍是旧目录那份。'
+        ),
+        info.phase === 'ready' && !info.exists && info.dir ? h('div', { className: 'dshab-ext-bad' }, '目录不存在：' + info.dir) : null,
+        info.error ? h('div', { className: 'dshab-ext-bad' }, '读取失败：' + info.error) : null,
+        note ? h('div', { className: /失败/.test(note) ? 'dshab-ext-bad' : 'dshab-ext-note' }, note) : null
+      );
+    }
+
+    function attachExtensionSettings(ctx) {
+      var attached = false;
+      function mount(subCtx) {
+        if (attached) return;
+        var slots = subCtx && typeof subCtx.get === 'function' ? subCtx.get('slots', false) : undefined;
+        if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') return;
+        attached = true;
+        subCtx.effect(function () {
+          if (typeof document === 'undefined' || !document.head) return function () {};
+          var style = document.createElement('style');
+          style.setAttribute('data-plugin-css', 'dsh-ai-browser-extension');
+          style.textContent = EXT_SETTINGS_CSS;
+          document.head.appendChild(style);
+          return function () {
+            if (style.parentNode) style.parentNode.removeChild(style);
+          };
+        }, 'dsh-ai-browser: extension settings styles');
+        subCtx.effect(function () {
+          return slots.inject(EXT_SETTINGS_ENTRY.name, function () {
+            return slots.register(EXT_SETTINGS_ENTRY, ExtensionSettingsCard);
+          });
+        }, 'dsh-ai-browser: extension detail section');
+      }
+      mount(ctx);
+      if (!attached && ctx && typeof ctx.inject === 'function') {
+        ctx.inject(['slots'], function (subCtx) { mount(subCtx); });
+      }
+    }
+
     return {
       name: 'dsh-ai-browser',
       inject: ['sidebarRightTabs', 'sidebarRight', 'slots'],
@@ -1144,6 +2163,7 @@ window.__ModuleLoader__.load({
         var ctrlWsRef = { ws: null };
         var srRef = { sr: null };
         var resourceTypeReady = false;
+        attachExtensionSettings(ctx);
         // 2026-12-16: 整页刷新 / 跳转离开 DSH 页面时，浏览器会卸载页面里已打开的侧栏标签页，
         // 卸载走的也是 onClose；那不该被当成「用户点了 ×」，否则每次刷新都会销毁接管页并
         // 给 AI 注入一条「标签页已被用户关闭」。pagehide / beforeunload 先立标记，
@@ -1178,6 +2198,7 @@ window.__ModuleLoader__.load({
           if (sr) srRef.sr = sr;
           if (!tabs || typeof tabs.register !== 'function' || !slotsSvc) return;
           var nativeId = 'dsh-ai-browser:page';
+          var externalNativeId = 'dsh-ai-browser:external';
           subCtx.effect(function () {
             return tabs.register({
               id: nativeId,
@@ -1190,6 +2211,7 @@ window.__ModuleLoader__.load({
               priority: 'extension',
               title: function (address) {
                 var p = parseResourceAddress(address);
+                if (p && p.pageId && p.pageId.indexOf('ext:') === 0) return '真实浏览器';
                 return p && p.pageId ? ('AI 浏览器 · ' + p.pageId) : 'AI 浏览器';
               },
               guide: [{
@@ -1201,6 +2223,27 @@ window.__ModuleLoader__.load({
               }]
             });
           }, 'dsh-ai-browser: register native resource tab');
+
+          subCtx.effect(function () {
+            return tabs.register({
+              id: externalNativeId,
+              kind: 'ai-browser-external',
+              keepMounted: false,
+              patterns: ['dsh-resource://ai-browser-external/**'],
+              canOpen: function (address) {
+                return String(address || '').indexOf('dsh-resource://ai-browser-external/') === 0;
+              },
+              priority: 'extension',
+              title: function () { return '真实浏览器'; },
+              guide: [{
+                id: 'open-external',
+                order: 46,
+                title: function () { return '真实浏览器'; },
+                description: function () { return '选择已连接的真实 Chrome 标签页在侧边栏实时预览（可多开）'; },
+                icon: RealBrowserIcon
+              }]
+            });
+          }, 'dsh-ai-browser: register native external browser tab');
 
           if (typeof slotsSvc.inject === 'function' && typeof slotsSvc.register === 'function') {
             subCtx.effect(function () {
@@ -1218,6 +2261,17 @@ window.__ModuleLoader__.load({
                 }, AiBrowserResourceBody);
               });
             }, 'dsh-ai-browser: register native resource tab body');
+            subCtx.effect(function () {
+              return slotsSvc.inject('sidebar.right.pane.tab', function () {
+                return slotsSvc.register({
+                  name: 'sidebar.right.pane.tab',
+                  key: externalNativeId,
+                  inject: function () {
+                    return { ctx: subCtx };
+                  }
+                }, ExternalBrowserPickerBody);
+              });
+            }, 'dsh-ai-browser: register native external browser tab body');
             // 标签页标题区：网页标题 + AI 接管中标识（只有接管中的标签页才有那颗琥珀色 SVG）。
             subCtx.effect(function () {
               return slotsSvc.inject('sidebar.right.pane.tab.title', function () {
@@ -1227,6 +2281,14 @@ window.__ModuleLoader__.load({
                 }, AiBrowserTabTitle);
               });
             }, 'dsh-ai-browser: register native resource tab title');
+            subCtx.effect(function () {
+              return slotsSvc.inject('sidebar.right.pane.tab.title', function () {
+                return slotsSvc.register({
+                  name: 'sidebar.right.pane.tab.title',
+                  key: externalNativeId
+                }, ExternalBrowserTabTitle);
+              });
+            }, 'dsh-ai-browser: register native external browser tab title');
             resourceTypeReady = true;
           }
         }
@@ -1414,6 +2476,39 @@ window.__ModuleLoader__.load({
                 }
               });
             }, 'dsh-ai-browser: register sidebar tab');
+
+            ctx.effect(function () {
+              return svc.registerTab({
+                id: 'ai-browser-external',
+                title: '真实浏览器',
+                description: '选择已连接的真实 Chrome 标签页在侧边栏实时预览（可多开）',
+                icon: RealBrowserIcon,
+                order: 46,
+                single: false,
+                createTab: function () {
+                  var nonce = 'ext-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+                  return {
+                    tab: {
+                      id: 'ai-browser-external-' + nonce,
+                      title: '真实浏览器',
+                      meta: { nonce: nonce }
+                    }
+                  };
+                },
+                component: function (tabProps) {
+                  return h(ExternalBrowserBetterTab, Object.assign({}, tabProps, {
+                    isPageUnloading: function () { return isPageUnloading; },
+                    onUpgradeToResource: upgradeToResource
+                  }));
+                },
+                onClose: function (tab, scope) {
+                  var sid = (scope && scope.sessionId) ? String(scope.sessionId) : '';
+                  var pid = (tab && tab.meta && tab.meta.pageId) ? String(tab.meta.pageId) : '';
+                  if (!pid) return;
+                  sendSidebarClosed(sid, pid);
+                }
+              });
+            }, 'dsh-ai-browser: register external sidebar tab');
           }
 
           if (typeof svc.subscribeState === 'function') {

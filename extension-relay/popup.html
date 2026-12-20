@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>DSH AI Browser Relay</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 310px;
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      background: #14181e;
+      color: #eef2f6;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .title { font-size: 14px; font-weight: 600; }
+    .sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+    .card {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255,255,255,0.05);
+      border: 1px solid rgba(255,255,255,0.1);
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11px; padding: 2px 8px; border-radius: 99px;
+      background: rgba(148,163,184,0.18); color: #cbd5e1;
+    }
+    .pill.ok { background: rgba(16,185,129,0.2); color: #34d399; }
+    .pill.warn { background: rgba(245,158,11,0.2); color: #fbbf24; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .switch {
+      position: relative; width: 42px; height: 24px; border-radius: 99px;
+      background: #334155; border: 0; cursor: pointer; transition: background .15s;
+    }
+    .switch.on { background: #10b981; }
+    .switch::after {
+      content: ""; position: absolute; top: 3px; left: 3px;
+      width: 18px; height: 18px; border-radius: 50%; background: #fff;
+      transition: transform .15s;
+    }
+    .switch.on::after { transform: translateX(18px); }
+    select, button.btn {
+      width: 100%; padding: 7px 10px; border-radius: 7px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(0,0,0,0.25); color: #eef2f6; font: inherit; font-size: 12px;
+    }
+    button.btn { cursor: pointer; background: rgba(255,255,255,0.09); margin-top: 8px; }
+    button.btn:hover { background: rgba(255,255,255,0.16); }
+    .kv { display: flex; justify-content: space-between; font-size: 12px; margin-top: 6px; color: #cbd5e1; }
+    .err { margin-top: 8px; font-size: 11px; color: #f87171; word-break: break-all; }
+    .footer { margin-top: 10px; display: flex; justify-content: space-between; font-size: 11px; color: #94a3b8; }
+    a { color: #60a5fa; text-decoration: none; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <div>
+      <div class="title">DSH 真实浏览器中继</div>
+      <div class="sub">关闭时完全静默 · 按需附着无常驻黄条</div>
+    </div>
+    <button id="toggleBtn" class="switch" type="button" aria-label="总开关"></button>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span>连接状态</span>
+      <span id="statusPill" class="pill"><span class="dot"></span><span id="statusText">已关闭</span></span>
+    </div>
+    <div class="kv"><span>实例标识</span><span id="instId">-</span></div>
+    <div class="kv"><span>本地中继</span><span id="curPort">-</span></div>
+    <div class="kv"><span>同步标签页 / 附着数</span><span id="counts">0 / 0</span></div>
+    <div id="errBox" class="err" style="display:none"></div>
+  </div>
+
+  <div class="card" id="instanceCard" style="display:none">
+    <div style="font-size:12px;margin-bottom:6px;color:#cbd5e1;">当前窗口归属实例</div>
+    <select id="instanceSelect"></select>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <button id="rescanBtn" class="btn" type="button" style="margin-top:0;">重新连接中继</button>
+      <button id="detachBtn" class="btn" type="button" style="margin-top:0;">立即断开调试器</button>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>本地环回 127.0.0.1</span>
+    <a id="openOptions">高级设置</a>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

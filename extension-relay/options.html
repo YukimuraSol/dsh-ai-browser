@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>DSH AI Browser Relay 设置</title>
+  <style>
+    body {
+      max-width: 560px;
+      margin: 32px auto;
+      padding: 0 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #14181e;
+      color: #eef2f6;
+      font-size: 14px;
+    }
+    h1 { font-size: 18px; margin-bottom: 6px; }
+    p.sub { color: #94a3b8; font-size: 12px; margin-top: 0; }
+    .card {
+      margin-top: 16px;
+      padding: 16px;
+      border-radius: 10px;
+      background: rgba(255,255,255,0.05);
+      border: 1px solid rgba(255,255,255,0.1);
+    }
+    label { display: block; font-size: 13px; margin-bottom: 6px; color: #cbd5e1; }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(0,0,0,0.28);
+      color: #fff;
+      font: inherit;
+    }
+    button {
+      margin-top: 12px;
+      padding: 8px 14px;
+      border-radius: 7px;
+      border: 0;
+      background: #2563eb;
+      color: #fff;
+      font: inherit;
+      cursor: pointer;
+    }
+    button.sec { background: rgba(255,255,255,0.12); margin-left: 8px; }
+    .msg { margin-top: 10px; font-size: 12px; color: #34d399; }
+  </style>
+</head>
+<body>
+  <h1>DSH AI Browser Relay 设置</h1>
+  <p class="sub">扩展固定连接本机唯一中继控制台 <b>127.0.0.1:17380</b>（仅环回，单例自举），无需手动配置 DSH 端口。单实例自动直连；多实例归属请在扩展弹窗中按浏览器窗口选择。</p>
+  <div class="card">
+    <label>本地中继控制台</label>
+    <div id="relayInfo" style="font-size:13px;color:#cbd5e1;">127.0.0.1:17380</div>
+    <div>
+      <button id="reconnectBtn" type="button">重新连接中继</button>
+    </div>
+    <div id="msg" class="msg"></div>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>

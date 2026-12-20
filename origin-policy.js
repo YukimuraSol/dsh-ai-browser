@@ -34,7 +34,14 @@ export function isLocalOrigin(req) {
     const u = new URL(origin)
     if (u.host === host) return true
     if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') return true
-    if (u.protocol === 'app:' || u.protocol === 'file:') return loopbackHost
+    if (
+      u.protocol === 'app:' ||
+      u.protocol === 'file:' ||
+      u.protocol === 'chrome-extension:' ||
+      u.protocol === 'edge-extension:' ||
+      u.protocol === 'moz-extension:' ||
+      u.protocol === 'extension:'
+    ) return loopbackHost
     return false
   } catch {
     return false

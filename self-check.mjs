@@ -1,9 +1,42 @@
 import assert from 'node:assert/strict'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BrowserManager } from './browser-manager.js'
 import { isLocalOrigin } from './origin-policy.js'
+
+function parseJpegDimensions(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    throw new Error('Not a valid JPEG buffer')
+  }
+  let offset = 2
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset++
+      continue
+    }
+    while (offset < buf.length && buf[offset] === 0xff) offset++
+    if (offset >= buf.length) break
+    const marker = buf[offset++]
+    if (marker === 0xd8 || marker === 0xd9) continue
+    if (offset + 2 > buf.length) break
+    const len = buf.readUInt16BE(offset)
+    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (offset + 7 > buf.length) break
+      const height = buf.readUInt16BE(offset + 3)
+      const width = buf.readUInt16BE(offset + 5)
+      return { width, height }
+    }
+    offset += len
+  }
+  throw new Error('JPEG SOF marker not found')
+}
 
 async function run() {
   const tempProfile = join(tmpdir(), `dsh-ai-browser-prof-${Date.now()}`)
@@ -15,12 +48,24 @@ async function run() {
   })
 
   let framesA = 0
+  let latestFrameBufA = null
   const cursorsA = []
+  const fileChoosersA = []
+  const fileChooserClosedA = []
   const clientA = {
     visible: true,
     send(msg) {
-      if (msg.type === 'frame' && msg.data) framesA++
+      if (msg.type === 'frame' && msg.data) {
+        framesA++
+        latestFrameBufA = Buffer.from(msg.data, 'base64')
+      }
       if (msg.type === 'cursor') cursorsA.push(msg)
+      if (msg.type === 'filechooser') fileChoosersA.push(msg)
+      if (msg.type === 'filechooser-closed') fileChooserClosedA.push(msg)
+    },
+    sendBinary(buf) {
+      framesA++
+      latestFrameBufA = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
     }
   }
   const clientB = {
@@ -370,8 +415,224 @@ async function run() {
     mgr.setClientVisible('sessionA', clientA, true)
     console.log('   OK single-state AI control, tab_takeover, IME insertText, CDP error guard & auto browser detection verified (' + resolvedBrowser.source + ')')
 
-    await mgr.open('sessionB', 'about:blank')
-    await mgr.closeSession('sessionA')
+    console.log('8. Testing follow-mode HiDPI screencast resolution & quality (dpr=1/q=75 vs dpr=2/q=88)...')
+    const sharpHtml = `<!doctype html><html><head><style>
+      body{margin:0;padding:20px;font-family:Segoe UI,Arial,sans-serif;background:#fff;color:#111}
+      h1{font-size:20px;margin:0 0 12px}
+      .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+      .card{border:1px solid #333;padding:10px;border-radius:6px;font-size:13px;line-height:1.5}
+      .tiny{font-size:11px;color:#333;letter-spacing:0.2px}
+    </style></head><body>
+      <h1>Follow Mode Clarity Benchmark — 高分屏清晰度验证</h1>
+      <div class="grid">
+        <div class="card"><b>12px/13px 细体文字测试</b><br><span class="tiny">0123456789 ABCDEFG abcdefg 中文边缘锐利度检查</span></div>
+        <div class="card"><b>1px 边框与对比度</b><br><span class="tiny">follow 640x760 DPR=1 vs DPR=2 Quality 75 vs 88</span></div>
+      </div>
+      <div id="tick" style="margin-top:16px;font-size:12px">frame-0</div>
+    </body></html>`
+    await mgr.manageControl('sessionA', 'tab_takeover', { pageId: clientA.pageId })
+    await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(sharpHtml), { pageId: clientA.pageId })
+    const waitFreshFrame = async (label) => {
+      await new Promise((r) => setTimeout(r, 200))
+      latestFrameBufA = null
+      const beforeCount = framesA
+      const tabPage = mgr._getTabState(mgr._getSession('sessionA'), clientA.pageId).page
+      const tStart = Date.now()
+      let n = 0
+      while (Date.now() - tStart < 5000) {
+        n++
+        await tabPage.evaluate((txt) => {
+          const el = document.getElementById('tick')
+          if (el) el.textContent = txt
+        }, `${label}-${n}`).catch(() => {})
+        await new Promise((r) => setTimeout(r, 150))
+        if (framesA >= beforeCount + 2 && latestFrameBufA) return latestFrameBufA
+      }
+      if (latestFrameBufA) return latestFrameBufA
+      throw new Error('Timed out waiting for screencast frame: ' + label)
+    }
+    // Baseline: dpr=1, quality=75 (old behavior)
+    mgr.screencastQuality = 75
+    await mgr.setViewportMode('follow', { width: 640, height: 760 }, { dpr: 1, client: clientA })
+    const frameDpr1 = await waitFreshFrame('dpr1-q75')
+    const dim1 = parseJpegDimensions(frameDpr1)
+    assert.ok(Math.abs(dim1.width - 640) <= 16 && Math.abs(dim1.height - 760) <= 16, `Expected ~640x760 at dpr=1, got ${dim1.width}x${dim1.height}`)
+
+    // Upgraded: dpr=2, quality=88 (new default)
+    mgr.screencastQuality = 88
+    await mgr.setViewportMode('follow', { width: 640, height: 760 }, { dpr: 2, client: clientA })
+    const frameDpr2 = await waitFreshFrame('dpr2-q88')
+    const dim2 = parseJpegDimensions(frameDpr2)
+    assert.ok(Math.abs(dim2.width - 1280) <= 16 && Math.abs(dim2.height - 1520) <= 16, `Expected ~1280x1520 at dpr=2, got ${dim2.width}x${dim2.height}`)
+    assert.ok(frameDpr2.length > frameDpr1.length, `Expected dpr=2/q=88 frame (${frameDpr2.length}B) to carry more detail than dpr=1/q=75 (${frameDpr1.length}B)`)
+    // Also persist comparison frames if DSH_AI_BROWSER_SAVE_COMPARE_DIR is set
+    if (process.env.DSH_AI_BROWSER_SAVE_COMPARE_DIR) {
+      mkdirSync(process.env.DSH_AI_BROWSER_SAVE_COMPARE_DIR, { recursive: true })
+      writeFileSync(join(process.env.DSH_AI_BROWSER_SAVE_COMPARE_DIR, 'before-dpr1-q75.jpg'), frameDpr1)
+      writeFileSync(join(process.env.DSH_AI_BROWSER_SAVE_COMPARE_DIR, 'after-dpr2-q88.jpg'), frameDpr2)
+    }
+    console.log(`   OK screencast HiDPI verified: dpr=1/q=75 => ${dim1.width}x${dim1.height} (${frameDpr1.length} B) vs dpr=2/q=88 => ${dim2.width}x${dim2.height} (${frameDpr2.length} B)`)
+
+    console.log('9. Testing HiDPI (dpr=1.5 & dpr=2) coordinate accuracy for AI act & WS human clicks...')
+    const coordHtml = `<!doctype html><html><body style="margin:0;padding:0;position:relative;width:640px;height:760px">
+      <button id="btn-ai" style="position:absolute;left:220px;top:310px;width:120px;height:44px;border:0;padding:0">AI Target</button>
+      <button id="btn-human" style="position:absolute;left:410px;top:520px;width:120px;height:44px;border:0;padding:0">Human Target</button>
+      <div id="log"></div>
+      <script>
+        window.__clicks = [];
+        function rec(who, e){ window.__clicks.push({ who, x: Math.round(e.clientX), y: Math.round(e.clientY), dpr: window.devicePixelRatio, iw: window.innerWidth }); }
+        document.getElementById('btn-ai').addEventListener('click', (e) => rec('ai', e));
+        document.getElementById('btn-human').addEventListener('click', (e) => rec('human', e));
+      </script>
+    </body></html>`
+    for (const testDpr of [1.5, 2]) {
+      await mgr.setViewportMode('follow', { width: 640, height: 760 }, { dpr: testDpr, client: clientA })
+      await mgr.manageControl('sessionA', 'tab_takeover', { pageId: clientA.pageId })
+      await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(coordHtml), { pageId: clientA.pageId })
+      const tabPage = mgr._getTabState(mgr._getSession('sessionA'), clientA.pageId).page
+      const envInfo = await tabPage.evaluate(() => ({ dpr: window.devicePixelRatio, iw: window.innerWidth, ih: window.innerHeight }))
+      assert.equal(envInfo.dpr, testDpr, `Expected window.devicePixelRatio=${testDpr}`)
+      assert.equal(envInfo.iw, 640, 'Expected logical innerWidth=640')
+
+      // AI click by selector and by logical coordinates (center of #btn-ai: 280, 332)
+      cursorsA.length = 0
+      mgr.setAgentRunning('sessionA', true)
+      await mgr.act('sessionA', [
+        { action: 'click', selector: '#btn-ai' },
+        { action: 'click', x: 280, y: 332 }
+      ])
+      mgr.setAgentRunning('sessionA', false)
+      assert.ok(cursorsA.some((c) => c.visible && Math.abs(c.x - 280) <= 2 && Math.abs(c.y - 332) <= 2), `AI cursor overlay must stay in logical coords at dpr=${testDpr}`)
+
+      // Human click via WS handleInput on free page (center of #btn-human: 470, 542)
+      await mgr.revokeControl('sessionA', clientA.pageId)
+      await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mousePressed', x: 470, y: 542, button: 'left', clickCount: 1 })
+      await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mouseReleased', x: 470, y: 542, button: 'left', clickCount: 1 })
+
+      const clicks = await tabPage.evaluate(() => window.__clicks)
+      assert.equal(clicks.length, 3, `Expected 3 clicks (2 AI + 1 human) at dpr=${testDpr}, got ${JSON.stringify(clicks)}`)
+      assert.equal(clicks[0].who, 'ai')
+      assert.ok(Math.abs(clicks[0].x - 280) <= 2 && Math.abs(clicks[0].y - 332) <= 2, `AI selector click offset at dpr=${testDpr}: ${JSON.stringify(clicks[0])}`)
+      assert.equal(clicks[1].who, 'ai')
+      assert.ok(Math.abs(clicks[1].x - 280) <= 2 && Math.abs(clicks[1].y - 332) <= 2, `AI coord click offset at dpr=${testDpr}: ${JSON.stringify(clicks[1])}`)
+      assert.equal(clicks[2].who, 'human')
+      assert.ok(Math.abs(clicks[2].x - 470) <= 2 && Math.abs(clicks[2].y - 542) <= 2, `Human WS click offset at dpr=${testDpr}: ${JSON.stringify(clicks[2])}`)
+    }
+    console.log('   OK HiDPI dpr=1.5 & dpr=2 coordinate mapping verified (error <= 2px for AI & human)')
+
+    console.log('10. Testing file upload (AI direct + indirect filechooser, human WS bridge + cancel + cleanup)...')
+    const tempUploadFixtureDir = join(tmpdir(), `dsh-ai-browser-fixture-${Date.now()}`)
+    mkdirSync(tempUploadFixtureDir, { recursive: true })
+    const file1 = join(tempUploadFixtureDir, 'homework.txt')
+    const file2 = join(tempUploadFixtureDir, 'notes.txt')
+    writeFileSync(file1, 'hello-homework-2026', 'utf8')
+    writeFileSync(file2, 'multi-file-ok', 'utf8')
+    try {
+      const uploadHtml = `<!doctype html><html><body style="margin:0;padding:16px">
+        <input id="direct-file" type="file" />
+        <input id="hidden-file" type="file" multiple accept=".txt" style="display:none" />
+        <button id="trigger-btn" style="position:absolute;left:40px;top:120px;width:160px;height:40px" onclick="document.getElementById('hidden-file').click()">选择作业文件</button>
+        <div id="upload-result">empty</div>
+        <script>
+          async function report(input) {
+            const items = [];
+            for (const f of input.files) {
+              const txt = await f.text();
+              items.push(f.name + ':' + txt);
+            }
+            document.getElementById('upload-result').textContent = items.join('|') || 'empty';
+          }
+          document.getElementById('direct-file').addEventListener('change', (e) => report(e.target));
+          document.getElementById('hidden-file').addEventListener('change', (e) => report(e.target));
+        </script>
+      </body></html>`
+
+      await mgr.manageControl('sessionA', 'tab_takeover', { pageId: clientA.pageId })
+      await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(uploadHtml), { pageId: clientA.pageId })
+
+      // 10a. AI direct upload to <input type="file">
+      fileChoosersA.length = 0
+      const upDirect = await mgr.act('sessionA', [{ action: 'upload', selector: '#direct-file', files: [file1] }])
+      assert.equal(upDirect.results[0].ok, true)
+      assert.equal(upDirect.results[0].mode, 'direct')
+      assert.deepEqual(upDirect.results[0].files, ['homework.txt'])
+      await new Promise((r) => setTimeout(r, 80))
+      let upOut = await mgr.act('sessionA', [{ action: 'text', selector: '#upload-result' }])
+      assert.equal(upOut.results[0].text, 'homework.txt:hello-homework-2026')
+      assert.equal(fileChoosersA.length, 0, 'AI direct upload must not trigger UI filechooser')
+
+      // 10b. AI indirect upload via clicking #trigger-btn (hidden <input type="file">)
+      const upIndirect = await mgr.act('sessionA', [{ action: 'upload', selector: '#trigger-btn', files: [file1, file2] }])
+      assert.equal(upIndirect.results[0].ok, true)
+      assert.equal(upIndirect.results[0].mode, 'filechooser')
+      assert.deepEqual(upIndirect.results[0].files, ['homework.txt', 'notes.txt'])
+      await new Promise((r) => setTimeout(r, 80))
+      upOut = await mgr.act('sessionA', [{ action: 'text', selector: '#upload-result' }])
+      assert.equal(upOut.results[0].text, 'homework.txt:hello-homework-2026|notes.txt:multi-file-ok')
+      assert.equal(fileChoosersA.length, 0, 'AI indirect upload must not leak filechooser prompt to UI')
+
+      // 10c. Missing file fails cleanly without hanging
+      let missingErr = ''
+      try {
+        await mgr.act('sessionA', [{ action: 'upload', selector: '#direct-file', files: [join(tempUploadFixtureDir, 'no-such-file.txt')] }])
+      } catch (err) {
+        missingErr = err.message
+      }
+      assert.ok(/File not found for upload/i.test(missingErr), 'Missing upload file should throw clear error: ' + missingErr)
+
+      // 10d. Human click triggers filechooser -> WS broadcast -> resolveFileChooser -> page reads file
+      await mgr.revokeControl('sessionA', clientA.pageId)
+      fileChoosersA.length = 0
+      fileChooserClosedA.length = 0
+      await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mousePressed', x: 120, y: 140, button: 'left', clickCount: 1 })
+      await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mouseReleased', x: 120, y: 140, button: 'left', clickCount: 1 })
+      const tFc = Date.now()
+      while (fileChoosersA.length === 0 && Date.now() - tFc < 3000) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.equal(fileChoosersA.length, 1, 'Human click on upload button should emit filechooser event to client')
+      assert.equal(fileChoosersA[0].multiple, true)
+      assert.equal(fileChoosersA[0].accept, '.txt')
+      const fcReqId = fileChoosersA[0].requestId
+      const resolvedFc = await mgr.resolveFileChooser('sessionA', clientA.pageId, fcReqId, [
+        { name: 'human-submit.txt', dataBase64: Buffer.from('from-human-sidebar', 'utf8').toString('base64') }
+      ])
+      assert.equal(resolvedFc.ok, true)
+      assert.deepEqual(resolvedFc.files, ['human-submit.txt'])
+      assert.ok(fileChooserClosedA.some((m) => m.requestId === fcReqId && m.ok === true), 'filechooser-closed should be sent')
+      await new Promise((r) => setTimeout(r, 80))
+      const tabPageUpload = mgr._getTabState(mgr._getSession('sessionA'), clientA.pageId).page
+      const humanTxt = await tabPageUpload.locator('#upload-result').innerText()
+      assert.equal(humanTxt, 'human-submit.txt:from-human-sidebar')
+      const trackedTempDirs = Array.from(mgr._getTabState(mgr._getSession('sessionA'), clientA.pageId)._uploadTempDirs)
+      assert.ok(trackedTempDirs.length === 1 && existsSync(trackedTempDirs[0]), 'Temp upload dir should exist while tab is open')
+
+      // 10e. Human click triggers filechooser -> cancelFileChooser -> page stays responsive
+      fileChoosersA.length = 0
+      fileChooserClosedA.length = 0
+      await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mousePressed', x: 120, y: 140, button: 'left', clickCount: 1 })
+      await mgr.handleInput('sessionA', clientA.pageId, { kind: 'mouse', eventType: 'mouseReleased', x: 120, y: 140, button: 'left', clickCount: 1 })
+      const tFc2 = Date.now()
+      while (fileChoosersA.length === 0 && Date.now() - tFc2 < 3000) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.equal(fileChoosersA.length, 1)
+      const cancelRes = await mgr.cancelFileChooser('sessionA', clientA.pageId, fileChoosersA[0].requestId)
+      assert.equal(cancelRes.ok, true)
+      assert.equal(cancelRes.cancelled, true)
+      assert.ok(fileChooserClosedA.some((m) => m.cancelled === true))
+      const stillAlive = await tabPageUpload.evaluate(() => document.getElementById('upload-result').textContent)
+      assert.equal(stillAlive, 'human-submit.txt:from-human-sidebar', 'Cancelling filechooser must not hang or corrupt page')
+
+      // Verify temp upload dirs get cleaned up on closeSession
+      await mgr.open('sessionB', 'about:blank')
+      await mgr.closeSession('sessionA')
+      assert.ok(!existsSync(trackedTempDirs[0]), 'Temp upload dir must be cleaned up when session closes')
+      console.log('   OK file upload (AI direct/indirect, human WS bridge, cancel & temp cleanup) verified')
+    } finally {
+      try { rmSync(tempUploadFixtureDir, { recursive: true, force: true }) } catch {}
+    }
+
     assert.ok(mgr.context, 'Chromium should stay alive while sessionB still has a tab')
     assert.equal((await mgr.getStatus('sessionB')).tabs.length, 1)
     await mgr.closeSession('sessionB')

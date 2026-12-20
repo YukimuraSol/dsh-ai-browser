@@ -1,12 +1,21 @@
 import { createRequire } from 'node:module'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { isExternalPageId, parseExternalPageId } from './external-relay-hub.js'
+import { ExternalContextTracker } from './external-context-tracker.js'
 
 export const VIEWPORT_PRESETS = {
   desktop: { width: 1440, height: 900 },
   mobile: { width: 390, height: 844 }
 }
+
+export const DEFAULT_SCREENCAST_QUALITY = 88
+export const MAX_SCREENCAST_WIDTH = 2560
+export const MAX_SCREENCAST_HEIGHT = 2000
+const DEFAULT_FILE_CHOOSER_TIMEOUT_MS = 120000
+const MAX_UPLOAD_TOTAL_BYTES = 50 * 1024 * 1024
 
 /**
  * AI 在没有接管任何标签页时调用 browser_act / browser_snapshot / browser_screenshot
@@ -18,6 +27,17 @@ function clampInt(n, min, max, fallback) {
   const v = Math.round(Number(n))
   if (!Number.isFinite(v)) return fallback
   return Math.max(min, Math.min(max, v))
+}
+
+function clampDpr(n, fallback = 1) {
+  const v = Number(n)
+  if (!Number.isFinite(v) || v <= 0) return fallback
+  return Math.round(Math.max(1, Math.min(2, v)) * 100) / 100
+}
+
+function sanitizeFileName(name, idx = 0) {
+  const base = basename(String(name || '')).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim()
+  return base || `upload-${idx + 1}.bin`
 }
 
 function stripAnsi(s) {
@@ -83,16 +103,37 @@ export class BrowserManager {
     this.profileDir = options.profileDir || join(process.cwd(), 'ai-browser-profile')
     this.shotsDir = options.shotsDir || join(process.cwd(), 'ai-browser-shots')
     this.browsersDir = options.browsersDir || join(process.cwd(), 'ai-browser-browsers')
+    this.uploadsDir = options.uploadsDir || join(tmpdir(), 'dsh-ai-browser-uploads')
     this.browserSource = null
-    this.screencastQuality = clampInt(options.screencastQuality, 25, 95, 75)
+    this.screencastQuality = clampInt(options.screencastQuality, 25, 95, DEFAULT_SCREENCAST_QUALITY)
     this.maxFps = clampInt(options.maxFps, 1, 30, 15)
+    this.fileChooserTimeoutMs = clampInt(options.fileChooserTimeoutMs, 200, 600000, DEFAULT_FILE_CHOOSER_TIMEOUT_MS)
     /** 宿主回调：AI 丢了某个标签页的控制权（用户点中断控制 / 关闭该页）时调用，见 _notifyControlLost。 */
     this.onControlLost = typeof options.onControlLost === 'function' ? options.onControlLost : null
+    /** 宿主回调：外部浏览器统一上下文通知（运行中防抖/即时 + 休眠基线 Diff）。 */
+    this.onContextNotice = typeof options.onContextNotice === 'function' ? options.onContextNotice : null
+
+    this.relayHub = null
+    this._relayUnsubs = []
+    /** 全局外部标签页单写锁：extPageId -> sessionId（同一时刻最多 1 个会话持有外部页 aiControlled）。 */
+    this.externalLocks = new Map()
+    this.contextTracker = new ExternalContextTracker({
+      visibilityDebounceMs: options.visibilityDebounceMs,
+      onEmit: (notice) => {
+        if (typeof this.onContextNotice === 'function') {
+          try { this.onContextNotice(notice) } catch {}
+        }
+      }
+    })
+    if (options.relayHub) {
+      this.attachRelayHub(options.relayHub)
+    }
 
     this.context = null
     this._launchPromise = null
     this._claimedPages = new WeakSet()
     this._nextPageSeq = 1
+    this._nextFileChooserSeq = 1
 
     /** @type {Map<string, any>} */
     this.sessions = new Map()
@@ -104,6 +145,7 @@ export class BrowserManager {
     // Single global viewport state shared across all sessions and tabs
     this.viewportMode = options.defaultViewportMode || 'follow'
     this.followSize = { width: 960, height: 760 }
+    this.dpr = clampDpr(options.dpr, 1)
     this._hasFollowSize = false
     this._degradeTimer = null
     this.viewport = this._resolveViewport()
@@ -136,21 +178,43 @@ export class BrowserManager {
     return s
   }
 
-  _newTabState(s, pageId) {
+  _newTabState(s, pageId, opts = {}) {
     const id = pageId || `p${this._nextPageSeq++}`
+    const ext = isExternalPageId(id) || opts.source === 'external'
+    const parsedExt = ext ? parseExternalPageId(id) : null
+    const liveTab = (ext && this.relayHub) ? this.relayHub.getTab(id) : null
+    const extConnected = !!(parsedExt && this.relayHub && this.relayHub.isInstanceConnected(parsedExt.instanceId))
+    const vis = liveTab ? liveTab.visibility : (extConnected ? 'CLOSED' : 'DISCONNECTED')
+    const avail = !!(extConnected && liveTab && liveTab.visibility === 'VISIBLE')
+    const unavailReason = !ext ? null
+      : !extConnected ? 'extension_disconnected'
+      : !liveTab ? 'tab_closed'
+      : liveTab.visibility === 'VISIBLE' ? null
+      : liveTab.visibility.toLowerCase()
     const ts = {
       pageId: id,
+      source: ext ? 'external' : 'builtin',
+      extInstanceId: parsedExt ? parsedExt.instanceId : null,
+      extTabId: parsedExt ? parsedExt.tabId : null,
+      extVisibility: ext ? vis : null,
+      extAvailable: ext ? avail : true,
+      extUnavailableReason: unavailReason,
+      extViewport: liveTab ? { width: liveTab.width || 1280, height: liveTab.height || 800 } : { width: 1280, height: 800 },
       page: null,
       cdp: null,
       screencastActive: false,
+      _screencastParams: null,
       _lastFrameAt: 0,
       lastFrame: null,
       clients: new Set(),
       sidebarOpen: false,
-      savedUrl: '',
-      lastTitle: '',
+      savedUrl: liveTab ? liveTab.url : '',
+      lastTitle: liveTab ? liveTab.title : '',
       _suspendTimer: null,
-      _startPromise: null
+      _startPromise: null,
+      _aiUploading: false,
+      _pendingFileChooser: null,
+      _uploadTempDirs: new Set()
     }
     s.tabStates.push(ts)
     return ts
@@ -224,6 +288,20 @@ export class BrowserManager {
     return count
   }
 
+  _resolveDpr() {
+    return clampDpr(this.dpr, 1)
+  }
+
+  _computeScreencastBounds(vp = this.viewport, dpr = this._resolveDpr()) {
+    const maxWidth = clampInt(Math.ceil((vp?.width || 960) * dpr), 180, MAX_SCREENCAST_WIDTH, 1600)
+    const maxHeight = clampInt(Math.ceil((vp?.height || 760) * dpr), 180, MAX_SCREENCAST_HEIGHT, 1200)
+    return {
+      maxWidth,
+      maxHeight,
+      quality: this.screencastQuality
+    }
+  }
+
   _resolveViewport() {
     if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
     if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
@@ -240,42 +318,68 @@ export class BrowserManager {
   getState(sessionId = '__default__', pageId = null) {
     const s = this._getSession(sessionId)
     const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getDisplayTabState(s)
+    const isExt = !!(ts && ts.source === 'external')
+    const liveExt = (isExt && this.relayHub) ? this.relayHub.getTab(ts.pageId) : null
+    const extConnected = !!(isExt && ts.extInstanceId && this.relayHub && this.relayHub.isInstanceConnected(ts.extInstanceId))
     let url = 'about:blank'
     try {
-      if (this._isPageAlive(ts)) {
+      if (isExt) {
+        url = (liveExt && liveExt.url) || ts.savedUrl || 'about:blank'
+      } else if (this._isPageAlive(ts)) {
         url = ts.page.url() || 'about:blank'
       } else if (ts && ts.savedUrl) {
         url = ts.savedUrl
       }
     } catch {}
+    const extVisibility = isExt ? (liveExt ? liveExt.visibility : (extConnected ? 'CLOSED' : 'DISCONNECTED')) : null
+    const extAvailable = isExt ? !!(extConnected && liveExt && liveExt.visibility === 'VISIBLE') : true
+    const extReason = !isExt ? null
+      : !extConnected ? 'extension_disconnected'
+      : !liveExt ? 'tab_closed'
+      : liveExt.visibility === 'VISIBLE' ? null
+      : liveExt.visibility.toLowerCase()
+    const effectiveViewport = isExt
+      ? {
+          width: Math.round(Number((liveExt && liveExt.width) || (ts.extViewport && ts.extViewport.width) || 1280) || 1280),
+          height: Math.round(Number((liveExt && liveExt.height) || (ts.extViewport && ts.extViewport.height) || 800) || 800)
+        }
+      : { ...this.viewport }
     const openSidebarCount = this.getOpenSidebarCount()
     const activeIndex = ts ? Math.max(0, s.tabStates.indexOf(ts)) : 0
     return {
       sessionId: s.id,
       pageId: ts ? ts.pageId : null,
+      source: isExt ? 'external' : 'builtin',
+      available: isExt ? extAvailable : true,
+      unavailableReason: extReason,
+      visibility: extVisibility,
+      externalLockedBy: isExt ? (this.externalLocks.get(ts.pageId) || null) : null,
       /** 会话里当前由 AI 接管的标签页 id；null = 没有接管页。 */
       aiControlledPageId: s.aiControlledPageId,
       /** 兼容旧字段名：语义已对齐到 aiControlledPageId。 */
       activePageId: s.aiControlledPageId,
       /** 本条状态所属的这个标签页是否正处于 AI 接管中。 */
       aiControlled: !!(ts && ts.pageId === s.aiControlledPageId),
-      running: this._isPageAlive(ts),
-      suspended: !!(ts && ts.savedUrl && !this._isPageAlive(ts)),
+      running: isExt ? extAvailable : this._isPageAlive(ts),
+      suspended: isExt ? !extAvailable : !!(ts && ts.savedUrl && !this._isPageAlive(ts)),
       url,
-      title: ts && ts.lastTitle ? ts.lastTitle : '',
+      title: isExt ? ((liveExt && liveExt.title) || ts.lastTitle || '') : (ts && ts.lastTitle ? ts.lastTitle : ''),
       tabCount: s.tabStates.length,
       activeTabIndex: activeIndex,
-      viewportMode: this.viewportMode,
-      viewport: { ...this.viewport },
-      degradedToDesktop: this.viewportMode === 'follow' && openSidebarCount === 0,
+      viewportMode: isExt ? 'external' : this.viewportMode,
+      viewport: effectiveViewport,
+      dpr: this._resolveDpr(),
+      degradedToDesktop: !isExt && this.viewportMode === 'follow' && openSidebarCount === 0,
       followSizeInitialized: this._hasFollowSize,
       openSidebarCount,
       aiBusy: s.aiBusy,
       aiAction: s.aiAction,
       agentRunning: s.agentRunning,
       sidebarVisible: ts ? this._hasVisibleClient(ts) : false,
+      muted: isExt && liveExt && typeof liveExt.muted === 'boolean' ? liveExt.muted : (ts ? (ts.muted !== false) : true),
       clients: ts ? ts.clients.size : 0,
-      browserSource: this.browserSource
+      browserSource: isExt ? 'external-chrome-relay' : this.browserSource,
+      externalBrowsers: this.relayHub ? this.relayHub.listExternalBrowsers((pid) => this.externalLocks.get(pid) || null) : []
     }
   }
 
@@ -283,19 +387,90 @@ export class BrowserManager {
     const s = this._getSession(sessionId)
     const activeTs = this._getDisplayTabState(s)
     const st = this.getState(sessionId, activeTs ? activeTs.pageId : null)
-    if (this._isPageAlive(activeTs)) {
+    if (activeTs && activeTs.source !== 'external' && this._isPageAlive(activeTs)) {
       st.title = await activeTs.page.title().catch(() => '')
     }
-    st.tabs = await Promise.all(s.tabStates.map(async (ts, idx) => ({
-      index: idx,
-      pageId: ts.pageId,
-      active: ts.pageId === s.aiControlledPageId,
-      aiControlled: ts.pageId === s.aiControlledPageId,
-      running: this._isPageAlive(ts),
-      url: this._isPageAlive(ts) ? (ts.page.url() || 'about:blank') : (ts.savedUrl || 'about:blank'),
-      title: this._isPageAlive(ts) ? await ts.page.title().catch(() => '') : ''
-    })))
-    if (this._isPageAlive(activeTs) && s.agentRunning) {
+    const sidebarTabs = await Promise.all(s.tabStates.map(async (ts, idx) => {
+      if (ts.source === 'external') {
+        const live = this.relayHub ? this.relayHub.getTab(ts.pageId) : null
+        const conn = !!(ts.extInstanceId && this.relayHub && this.relayHub.isInstanceConnected(ts.extInstanceId))
+        const vis = live ? live.visibility : (conn ? 'CLOSED' : 'DISCONNECTED')
+        const avail = !!(conn && live && live.visibility === 'VISIBLE')
+        const reason = !conn ? 'extension_disconnected' : !live ? 'tab_closed' : (live.visibility === 'VISIBLE' ? null : live.visibility.toLowerCase())
+        return {
+          index: idx,
+          pageId: ts.pageId,
+          source: 'external',
+          inSidebar: true,
+          active: ts.pageId === s.aiControlledPageId,
+          aiControlled: ts.pageId === s.aiControlledPageId,
+          running: avail,
+          available: avail,
+          reason,
+          visibility: vis,
+          lockedBySessionId: this.externalLocks.get(ts.pageId) || null,
+          url: (live && live.url) || ts.savedUrl || 'about:blank',
+          title: (live && live.title) || ts.lastTitle || ''
+        }
+      }
+      return {
+        index: idx,
+        pageId: ts.pageId,
+        source: 'builtin',
+        inSidebar: true,
+        active: ts.pageId === s.aiControlledPageId,
+        aiControlled: ts.pageId === s.aiControlledPageId,
+        running: this._isPageAlive(ts),
+        available: true,
+        reason: null,
+        url: this._isPageAlive(ts) ? (ts.page.url() || 'about:blank') : (ts.savedUrl || 'about:blank'),
+        title: this._isPageAlive(ts) ? await ts.page.title().catch(() => '') : ''
+      }
+    }))
+
+    // Merge connected external tabs not already represented in s.tabStates
+    const externalBrowsers = this.relayHub
+      ? this.relayHub.listExternalBrowsers((pid) => this.externalLocks.get(pid) || null)
+      : []
+    const inSidebarIds = new Set(sidebarTabs.map((t) => t.pageId))
+    const mergedTabs = [...sidebarTabs]
+    for (const br of externalBrowsers) {
+      for (const et of br.tabs) {
+        if (inSidebarIds.has(et.pageId)) continue
+        mergedTabs.push({
+          index: mergedTabs.length,
+          pageId: et.pageId,
+          source: 'external',
+          inSidebar: false,
+          active: et.pageId === s.aiControlledPageId,
+          aiControlled: et.pageId === s.aiControlledPageId,
+          running: et.available,
+          available: et.available,
+          reason: et.available ? null : String(et.visibility || '').toLowerCase(),
+          visibility: et.visibility,
+          lockedBySessionId: et.lockedBySessionId,
+          url: et.url,
+          title: et.title
+        })
+      }
+    }
+
+    st.tabs = mergedTabs
+    st.sidebar = {
+      open: !!(activeTs && (activeTs.sidebarOpen || this._hasVisibleClient(activeTs))),
+      visible: !!(activeTs && this._hasVisibleClient(activeTs)),
+      currentPageId: activeTs ? activeTs.pageId : null,
+      source: activeTs ? (activeTs.source || 'builtin') : null,
+      available: activeTs ? (activeTs.source === 'external' ? st.available : true) : false,
+      reason: activeTs ? (activeTs.source === 'external' ? st.unavailableReason : null) : 'no_sidebar_tab',
+      aiControlled: st.aiControlled,
+      url: st.url,
+      title: st.title,
+      tabs: sidebarTabs
+    }
+    st.externalBrowsers = externalBrowsers
+
+    if (activeTs && activeTs.source !== 'external' && this._isPageAlive(activeTs) && s.agentRunning) {
       this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_status · 检查状态', false, false, 'pointer').catch(() => {})
     }
     return st
@@ -400,6 +575,11 @@ export class BrowserManager {
     if (!next) {
       this.hideCursor(sessionId)
       this._releaseMouseIfHeld(s).catch(() => {})
+      // Entering idle: capture baseline snapshot for focused external page
+      this._captureExternalIdleBaseline(s)
+    } else {
+      // Waking up: flush idle baseline diff (if any) before agent executes next step
+      this.flushIdleContextDiff(sessionId)
     }
     for (const ts of s.tabStates) {
       this._scheduleSuspendCheck(s, ts)
@@ -414,8 +594,14 @@ export class BrowserManager {
     if (!ts) return
     const prevX = s.aiCursor.x
     const prevY = s.aiCursor.y
-    const cx = clampInt(x, 0, this.viewport.width, Math.round(this.viewport.width / 2))
-    const cy = clampInt(y, 0, this.viewport.height, Math.round(this.viewport.height / 2))
+    const maxW = (ts.source === 'external' && !ts.extAvailable && ts.extPlaceholderLayout && ts.extPlaceholderLayout.width)
+      ? ts.extPlaceholderLayout.width
+      : (ts.source === 'external' && ts.extViewport && ts.extViewport.width ? ts.extViewport.width : this.viewport.width)
+    const maxH = (ts.source === 'external' && !ts.extAvailable && ts.extPlaceholderLayout && ts.extPlaceholderLayout.height)
+      ? ts.extPlaceholderLayout.height
+      : (ts.source === 'external' && ts.extViewport && ts.extViewport.height ? ts.extViewport.height : this.viewport.height)
+    const cx = clampInt(x, 0, maxW, Math.round(maxW / 2))
+    const cy = clampInt(y, 0, maxH, Math.round(maxH / 2))
     const dist = Math.hypot(cx - prevX, cy - prevY)
     if (mode === 'pointer') {
       s._lastPointerAt = Date.now()
@@ -427,8 +613,12 @@ export class BrowserManager {
     s.aiCursor = { visible: true, x: cx, y: cy, label: String(label || ''), mode, at: Date.now() }
     this._broadcastTab(ts, { type: 'cursor', pageId: ts.pageId, visible: true, x: cx, y: cy, label: s.aiCursor.label, mode, ripple: !!ripple })
     const waitMs = glideWait === true ? 220 : (typeof glideWait === 'number' && glideWait > 0 ? glideWait : 0)
-    if (waitMs > 0 && dist > 14 && this._isPageAlive(ts)) {
-      await ts.page.waitForTimeout(waitMs)
+    if (waitMs > 0) {
+      if (dist > 14 && this._isPageAlive(ts)) {
+        await ts.page.waitForTimeout(waitMs)
+      } else if (ts.source === 'external' && ts.clients && ts.clients.size > 0) {
+        await new Promise((r) => setTimeout(r, waitMs))
+      }
     }
   }
 
@@ -467,20 +657,38 @@ export class BrowserManager {
     this._broadcastTab(ts, { type: 'cursor', pageId: ts.pageId, visible: true, x, y, label: 'Thinking...', mode: 'thinking', ripple: false })
   }
 
-  async _syncAllSessionsViewport() {
+  async _applyPageViewportAndDpr(ts, target, dpr = this._resolveDpr()) {
+    if (!this._isPageAlive(ts)) return
+    const curVp = ts.page.viewportSize()
+    if (!curVp || curVp.width !== target.width || curVp.height !== target.height) {
+      await ts.page.setViewportSize(target).catch(() => {})
+    }
+    if (ts.cdp) {
+      await ts.cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: target.width,
+        height: target.height,
+        deviceScaleFactor: dpr,
+        mobile: this.viewportMode === 'mobile'
+      }).catch(() => {})
+    }
+  }
+
+  async _syncAllSessionsViewport(opts = {}) {
     if (this._degradeTimer) {
       clearTimeout(this._degradeTimer)
       this._degradeTimer = null
     }
     const target = this._resolveViewport()
-    const changed = target.width !== this.viewport.width || target.height !== this.viewport.height
+    const dpr = this._resolveDpr()
+    const changed = target.width !== this.viewport.width || target.height !== this.viewport.height || !!opts.dprChanged || !!opts.modeChanged
     this.viewport = target
     if (changed) {
       for (const s of this.sessions.values()) {
         for (const ts of s.tabStates) {
           ts.lastFrame = null
           if (this._isPageAlive(ts)) {
-            await ts.page.setViewportSize(target).catch(() => {})
+            await this._applyPageViewportAndDpr(ts, target, dpr)
+            await this._syncScreencast(ts).catch(() => {})
           }
         }
       }
@@ -509,11 +717,17 @@ export class BrowserManager {
     const s = this._getSession(sessionId)
     let ts = pageId ? this._getTabState(s, pageId) : null
     if (!ts) {
-      if (opts.newTab) {
+      if (isExternalPageId(pageId)) {
+        ts = this._newTabState(s, pageId, { source: 'external' })
+        ts.muted = true
+        if (this.relayHub) {
+          this.relayHub.rpc(ts.pageId, 'set_muted', { muted: true }).catch(() => {})
+        }
+      } else if (opts.newTab) {
         ts = this._newTabState(s)
       } else {
         // Reuse an unbound tabState if one exists (e.g. first manual open), otherwise mint a new tabState
-        ts = s.tabStates.find((t) => t.clients.size === 0 && !t.sidebarOpen)
+        ts = s.tabStates.find((t) => t.source !== 'external' && t.clients.size === 0 && !t.sidebarOpen)
           || (pageId ? this._newTabState(s, pageId) : this._newTabState(s))
       }
     }
@@ -554,7 +768,7 @@ export class BrowserManager {
   }
 
   _scheduleSuspendCheck(s, ts) {
-    if (!ts) return
+    if (!ts || ts.source === 'external') return
     if (s.agentRunning || s.aiBusy || this._hasVisibleClient(ts)) {
       if (ts._suspendTimer) {
         clearTimeout(ts._suspendTimer)
@@ -581,7 +795,10 @@ export class BrowserManager {
         if (cur && cur !== 'about:blank') ts.savedUrl = cur
       } catch {}
     }
+    this._clearPendingFileChooser(ts, { notify: true, reason: 'suspended' })
+    this._cleanupTabUploadTempDirs(ts)
     ts.screencastActive = false
+    ts._screencastParams = null
     ts.lastFrame = null
     const p = ts.page
     ts.page = null
@@ -686,11 +903,13 @@ export class BrowserManager {
     const launchOpts = {
       headless: true,
       viewport: this._resolveViewport(),
+      deviceScaleFactor: this._resolveDpr(),
       ignoreHTTPSErrors: true,
       args: [
         '--disable-blink-features=AutomationControlled',
         '--no-first-run',
-        '--no-default-browser-check'
+        '--no-default-browser-check',
+        '--force-device-scale-factor=2'
       ]
     }
     if (resolved && resolved.executablePath && existsSync(resolved.executablePath)) {
@@ -782,18 +1001,54 @@ export class BrowserManager {
         }
       } catch {}
     })
+    p.on('filechooser', async (fileChooser) => {
+      try {
+        if (p !== ts.page) return
+        if (ts._aiUploading) return
+        this._clearPendingFileChooser(ts, { notify: true, reason: 'replaced' })
+        const requestId = `fc_${Date.now()}_${this._nextFileChooserSeq++}`
+        const multiple = typeof fileChooser.isMultiple === 'function' ? !!fileChooser.isMultiple() : false
+        let accept = ''
+        try {
+          const el = fileChooser.element()
+          if (el && typeof el.getAttribute === 'function') {
+            accept = String((await el.getAttribute('accept')) || '')
+          }
+        } catch {}
+        if (ts.clients.size === 0) return
+        const timer = setTimeout(() => {
+          if (ts._pendingFileChooser && ts._pendingFileChooser.requestId === requestId) {
+            this._clearPendingFileChooser(ts, { notify: true, reason: 'timeout' })
+          }
+        }, this.fileChooserTimeoutMs)
+        ts._pendingFileChooser = { requestId, fileChooser, multiple, accept, timer, createdAt: Date.now() }
+        this._broadcastTab(ts, {
+          type: 'filechooser',
+          requestId,
+          pageId: ts.pageId,
+          multiple,
+          accept
+        })
+      } catch {}
+    })
     p.on('close', () => {
       if (p !== ts.page) return
+      this._clearPendingFileChooser(ts, { notify: true, reason: 'closed' })
+      this._cleanupTabUploadTempDirs(ts)
       ts.page = null
       ts.cdp = null
       ts.screencastActive = false
+      ts._screencastParams = null
       this.broadcastTabState(s, ts)
     })
     p.on('crash', () => {
       if (p !== ts.page) return
+      this._clearPendingFileChooser(ts, { notify: true, reason: 'crashed' })
+      this._cleanupTabUploadTempDirs(ts)
       ts.page = null
       ts.cdp = null
       ts.screencastActive = false
+      ts._screencastParams = null
       this.broadcastTabState(s, ts)
     })
   }
@@ -802,6 +1057,7 @@ export class BrowserManager {
     if (!p || p.isClosed()) return
     if (ts.cdp && ts.screencastActive) {
       ts.screencastActive = false
+      ts._screencastParams = null
       try { await ts.cdp.send('Page.stopScreencast') } catch {}
     }
     ts.page = p
@@ -811,11 +1067,8 @@ export class BrowserManager {
     }
     const targetVp = this._resolveViewport()
     this.viewport = targetVp
-    const curVp = p.viewportSize()
-    if (!curVp || curVp.width !== targetVp.width || curVp.height !== targetVp.height) {
-      await p.setViewportSize(targetVp).catch(() => {})
-    }
     ts.cdp = await this.context.newCDPSession(p)
+    await this._applyPageViewportAndDpr(ts, targetVp, this._resolveDpr())
     ts.cdp.on('Page.screencastFrame', async (ev) => {
       try {
         await ts.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
@@ -848,30 +1101,209 @@ export class BrowserManager {
   }
 
   async _syncScreencast(ts) {
-    if (!ts || !ts.cdp || !this._isPageAlive(ts)) return
+    if (!ts) return
+    if (ts.source === 'external') {
+      this._syncExternalWatch(ts)
+      return
+    }
+    if (!ts.cdp || !this._isPageAlive(ts)) return
     const want = this._hasVisibleClient(ts)
-    if (want && !ts.screencastActive) {
+    const params = this._computeScreencastBounds(this.viewport, this._resolveDpr())
+    if (want) {
+      const prev = ts._screencastParams
+      const sameParams = !!(
+        ts.screencastActive &&
+        prev &&
+        prev.maxWidth === params.maxWidth &&
+        prev.maxHeight === params.maxHeight &&
+        prev.quality === params.quality
+      )
+      if (sameParams) return
+      if (ts.screencastActive) {
+        ts.screencastActive = false
+        ts._screencastParams = null
+        try { await ts.cdp.send('Page.stopScreencast') } catch {}
+      }
       ts.screencastActive = true
       try {
         await ts.cdp.send('Page.startScreencast', {
           format: 'jpeg',
-          quality: this.screencastQuality,
-          maxWidth: 1600,
-          maxHeight: 1200,
+          quality: params.quality,
+          maxWidth: params.maxWidth,
+          maxHeight: params.maxHeight,
           everyNthFrame: 1
         })
+        ts._screencastParams = params
       } catch {
         ts.screencastActive = false
+        ts._screencastParams = null
       }
     } else if (!want && ts.screencastActive) {
       ts.screencastActive = false
+      ts._screencastParams = null
       try { await ts.cdp.send('Page.stopScreencast') } catch {}
     }
+  }
+
+  _clearPendingFileChooser(ts, { notify = false, reason = 'cancelled' } = {}) {
+    if (!ts || !ts._pendingFileChooser) return
+    const pending = ts._pendingFileChooser
+    ts._pendingFileChooser = null
+    if (pending.timer) {
+      clearTimeout(pending.timer)
+      pending.timer = null
+    }
+    if (notify) {
+      this._broadcastTab(ts, {
+        type: 'filechooser-closed',
+        requestId: pending.requestId,
+        pageId: ts.pageId,
+        cancelled: true,
+        reason
+      })
+    }
+  }
+
+  _cleanupTabUploadTempDirs(ts) {
+    if (!ts || !ts._uploadTempDirs || ts._uploadTempDirs.size === 0) return
+    for (const dir of Array.from(ts._uploadTempDirs)) {
+      try { rmSync(dir, { recursive: true, force: true }) } catch {}
+      ts._uploadTempDirs.delete(dir)
+    }
+  }
+
+  async resolveFileChooser(sessionId, pageId, requestId, files = []) {
+    const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, pageId)
+    if (!ts || !ts._pendingFileChooser) {
+      return { ok: false, error: 'No pending file chooser for this tab' }
+    }
+    if (requestId && ts._pendingFileChooser.requestId !== requestId) {
+      return { ok: false, error: 'File chooser request expired or mismatched' }
+    }
+    const pending = ts._pendingFileChooser
+    ts._pendingFileChooser = null
+    if (pending.timer) {
+      clearTimeout(pending.timer)
+      pending.timer = null
+    }
+    if (!Array.isArray(files) || files.length === 0) {
+      this._broadcastTab(ts, {
+        type: 'filechooser-closed',
+        requestId: pending.requestId,
+        pageId: ts.pageId,
+        cancelled: true,
+        reason: 'empty'
+      })
+      return { ok: true, cancelled: true, count: 0 }
+    }
+    const reqDir = join(this.uploadsDir, `${ts.pageId}-${pending.requestId}`)
+    mkdirSync(reqDir, { recursive: true })
+    ts._uploadTempDirs.add(reqDir)
+    const writtenPaths = []
+    let totalBytes = 0
+    const usedNames = new Set()
+    try {
+      for (let idx = 0; idx < files.length; idx++) {
+        const item = files[idx]
+        if (!item || typeof item !== 'object') continue
+        let rawName = sanitizeFileName(item.name, idx)
+        if (usedNames.has(rawName)) {
+          rawName = `${idx + 1}-${rawName}`
+        }
+        usedNames.add(rawName)
+        const b64 = String(item.dataBase64 || '')
+        const buf = Buffer.from(b64, 'base64')
+        totalBytes += buf.length
+        if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+          throw new Error(`Uploaded files exceed limit (${Math.round(MAX_UPLOAD_TOTAL_BYTES / (1024 * 1024))} MB)`)
+        }
+        const outPath = join(reqDir, rawName)
+        writeFileSync(outPath, buf)
+        writtenPaths.push(outPath)
+      }
+      if (writtenPaths.length === 0) {
+        this._broadcastTab(ts, {
+          type: 'filechooser-closed',
+          requestId: pending.requestId,
+          pageId: ts.pageId,
+          cancelled: true,
+          reason: 'empty'
+        })
+        return { ok: true, cancelled: true, count: 0 }
+      }
+      await pending.fileChooser.setFiles(writtenPaths)
+      this._broadcastTab(ts, {
+        type: 'filechooser-closed',
+        requestId: pending.requestId,
+        pageId: ts.pageId,
+        ok: true,
+        count: writtenPaths.length
+      })
+      return { ok: true, count: writtenPaths.length, files: writtenPaths.map((fp) => basename(fp)) }
+    } catch (err) {
+      try { rmSync(reqDir, { recursive: true, force: true }) } catch {}
+      ts._uploadTempDirs.delete(reqDir)
+      const msg = stripAnsi((err && err.message) || err)
+      this._broadcastTab(ts, {
+        type: 'filechooser-closed',
+        requestId: pending.requestId,
+        pageId: ts.pageId,
+        ok: false,
+        error: msg
+      })
+      throw new Error(msg)
+    }
+  }
+
+  async cancelFileChooser(sessionId, pageId, requestId) {
+    const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, pageId)
+    if (!ts || !ts._pendingFileChooser) {
+      return { ok: true, cancelled: false }
+    }
+    if (requestId && ts._pendingFileChooser.requestId !== requestId) {
+      return { ok: false, error: 'File chooser request mismatch' }
+    }
+    this._clearPendingFileChooser(ts, { notify: true, reason: 'cancelled' })
+    return { ok: true, cancelled: true }
   }
 
   async _closeTabState(s, ts, notifyUi = true, opts = {}) {
     if (!ts) return
     const wasControlled = s.aiControlledPageId === ts.pageId
+    if (ts.source === 'external') {
+      // Closing a DSH sidebar placeholder for an external tab NEVER closes the user's real Chrome tab.
+      const lostTitle = ts.lastTitle || ''
+      const lostUrl = ts.savedUrl || ''
+      if (this.relayHub) {
+        this.relayHub.setWatch(ts.pageId, false)
+      }
+      this._releaseExternalLock(ts.pageId, s.id)
+      ts.sidebarOpen = false
+      ts.screencastActive = false
+      ts.lastFrame = null
+      const idx = s.tabStates.indexOf(ts)
+      if (idx !== -1) s.tabStates.splice(idx, 1)
+      if (wasControlled) {
+        s.aiControlledPageId = null
+        if (opts && opts.fromUser) {
+          this.contextTracker.recordEvent(s.id, {
+            kind: 'revoked',
+            pageId: ts.pageId,
+            title: lostTitle,
+            url: lostUrl,
+            running: !!s.agentRunning,
+            at: Date.now()
+          })
+        } else {
+          this.contextTracker.clearBaseline(s.id)
+        }
+      }
+      if (notifyUi) this.notifyCloseTab(s.id, ts.pageId)
+      this.broadcastSessionStates(s.id)
+      return
+    }
     // 关闭前先记下标题与地址：用户关闭 AI 接管页时要靠它们写通知文案。
     let lostTitle = ''
     let lostUrl = ts.savedUrl || ''
@@ -885,9 +1317,12 @@ export class BrowserManager {
       clearTimeout(ts._suspendTimer)
       ts._suspendTimer = null
     }
+    this._clearPendingFileChooser(ts, { notify: true, reason: 'closed' })
+    this._cleanupTabUploadTempDirs(ts)
     ts.savedUrl = ''
     ts.sidebarOpen = false
     ts.screencastActive = false
+    ts._screencastParams = null
     ts.lastFrame = null
     const p = ts.page
     ts.page = null
@@ -946,17 +1381,76 @@ export class BrowserManager {
       return this.getStatus(sessionId)
     }
     if (action === 'switch' || action === 'takeover') {
-      // 接管一个已有标签页（用户手动开的、或此前被收回的）。index 为 tab_list 的 0-based 索引，也可直接给 pageId。
+      // 接管一个已有标签页（内置页或外部真实浏览器页 ext:<instanceId>:<chromeTabId>）。
+      let targetPageId = pageId ? String(pageId) : ''
+      if (!targetPageId && index !== undefined && index !== null) {
+        const stNow = await this.getStatus(sessionId)
+        const idxClamped = clampInt(index, 0, Math.max(0, stNow.tabs.length - 1), 0)
+        const picked = stNow.tabs[idxClamped]
+        if (picked) targetPageId = picked.pageId
+      }
+
+      if (isExternalPageId(targetPageId)) {
+        const live = this.relayHub ? this.relayHub.getTab(targetPageId) : null
+        const parsed = parseExternalPageId(targetPageId)
+        const connected = !!(parsed && this.relayHub && this.relayHub.isInstanceConnected(parsed.instanceId))
+        if (!connected) {
+          const err = new Error(`External browser extension for ${targetPageId} is not connected`)
+          err.code = 'EXTENSION_DISCONNECTED'
+          throw err
+        }
+        if (!live) {
+          const err = new Error(`External tab ${targetPageId} not found or already closed`)
+          err.code = 'TAB_CLOSED'
+          throw err
+        }
+        // Global single-write lock across all DSH sessions
+        const holder = this.externalLocks.get(targetPageId)
+        if (holder && holder !== s.id) {
+          return {
+            ok: false,
+            errorCode: 'EXTERNAL_TAB_LOCKED',
+            lockedBySessionId: holder,
+            pageId: targetPageId,
+            message: `外部真实浏览器标签页 ${targetPageId} 正被另一个 DSH 会话（${holder}）接管中。同一时刻仅允许 1 个会话持有该标签页的控制权。`
+          }
+        }
+        this._acquireExternalLock(targetPageId, s.id)
+        if (s.aiControlledPageId && s.aiControlledPageId !== targetPageId && isExternalPageId(s.aiControlledPageId)) {
+          this._releaseExternalLock(s.aiControlledPageId, s.id)
+        }
+        let target = this._getTabState(s, targetPageId)
+        if (!target) {
+          target = this._newTabState(s, targetPageId, { source: 'external' })
+        }
+        target.sidebarOpen = true
+        s.aiControlledPageId = target.pageId
+        this.contextTracker.clearConsumedForPage(s.id, target.pageId)
+        if (!s.agentRunning) {
+          this._captureExternalIdleBaseline(s)
+        }
+        this.notifyAutoOpen(sessionId, target.pageId)
+        this.notifyFocusTab(sessionId, target.pageId)
+        this._syncExternalWatch(target)
+        this.broadcastSessionStates(sessionId)
+        return this.getStatus(sessionId)
+      }
+
+      // Builtin tab switch/takeover
       let target = null
       let idx = -1
-      if (pageId) {
-        target = this._getTabState(s, pageId)
+      if (targetPageId) {
+        target = this._getTabState(s, targetPageId)
         idx = target ? s.tabStates.indexOf(target) : -1
       } else {
         idx = clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
         target = s.tabStates[idx]
       }
       if (!target) throw new Error(`Tab ${pageId ? ('pageId ' + pageId) : ('index ' + index)} not found`)
+      if (s.aiControlledPageId && s.aiControlledPageId !== target.pageId && isExternalPageId(s.aiControlledPageId)) {
+        this._releaseExternalLock(s.aiControlledPageId, s.id)
+        this.contextTracker.clearBaseline(s.id)
+      }
       s.aiControlledPageId = target.pageId
       await this.ensureStarted(sessionId, { pageId: target.pageId })
       this.notifyFocusTab(sessionId, target.pageId)
@@ -965,27 +1459,49 @@ export class BrowserManager {
       return this.getStatus(sessionId)
     }
     if (action === 'close') {
-      const idx = index == null ? s.tabStates.findIndex((t) => t.pageId === s.aiControlledPageId) : clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
-      const target = s.tabStates[idx]
-      if (!target) throw new Error(`Tab index ${index} not found`)
-      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
+      let target = null
+      if (pageId) {
+        target = this._getTabState(s, pageId)
+      } else if (index != null) {
+        const idx = clampInt(index, 0, Math.max(0, s.tabStates.length - 1), 0)
+        target = s.tabStates[idx]
+      } else {
+        target = this._getAiControlledTabState(s) || this._getDisplayTabState(s)
+      }
+      if (!target) throw new Error(`Tab ${pageId ? ('pageId ' + pageId) : ('index ' + index)} not found`)
+      const wasExternal = target.source === 'external'
+      if (!wasExternal) {
+        await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, 24, 'browser_control · tab_close', false, false, 'pointer')
+      }
       if (s.tabStates.length <= 1) {
         await this.closeSession(sessionId)
-        return { closed: true, tabs: [] }
+        return { closed: true, tabs: [], ...(wasExternal ? { externalClosedPlaceholderOnly: true } : {}) }
       }
       await this._closeTabState(s, target, true)
       if (s.aiControlledPageId) this.notifyFocusTab(sessionId, s.aiControlledPageId)
-      return this.getStatus(sessionId)
+      const stAfterClose = await this.getStatus(sessionId)
+      return wasExternal ? { ...stAfterClose, externalClosedPlaceholderOnly: true } : stAfterClose
     }
     throw new Error(`Unsupported tab action: ${action}`)
   }
 
   async setViewportMode(mode, customSize, opts = {}) {
     if (opts.client && opts.client.visible === false) {
-      return { ...this.viewport, mode: this.viewportMode, ignored: 'hidden-client' }
+      return { ...this.viewport, mode: this.viewportMode, dpr: this._resolveDpr(), ignored: 'hidden-client' }
     }
+    const prevMode = this.viewportMode
     if (mode === 'desktop' || mode === 'mobile' || mode === 'follow') {
       this.viewportMode = mode
+    }
+    const modeChanged = this.viewportMode !== prevMode
+    const rawDpr = opts.dpr !== undefined ? opts.dpr : (customSize && customSize.dpr !== undefined ? customSize.dpr : undefined)
+    let dprChanged = false
+    if (rawDpr !== undefined && rawDpr !== null && Number.isFinite(Number(rawDpr)) && Number(rawDpr) > 0) {
+      const nextDpr = clampDpr(rawDpr, this.dpr)
+      if (nextDpr !== this.dpr) {
+        this.dpr = nextDpr
+        dprChanged = true
+      }
     }
     if (customSize && customSize.width && customSize.height) {
       const w = clampInt(customSize.width, 180, 2560, this.viewport.width)
@@ -1000,10 +1516,11 @@ export class BrowserManager {
         this.viewport = { width: w, height: h }
       }
     }
-    await this._syncAllSessionsViewport()
+    await this._syncAllSessionsViewport({ dprChanged, modeChanged })
     return {
       ...this.viewport,
       mode: this.viewportMode,
+      dpr: this._resolveDpr(),
       degradedToDesktop: this.viewportMode === 'follow' && this.getOpenSidebarCount() === 0
     }
   }
@@ -1016,6 +1533,15 @@ export class BrowserManager {
       return this.closeSession(sessionId)
     }
     if (act === 'viewport') {
+      if (activeTs && activeTs.source === 'external') {
+        return {
+          ok: false,
+          errorCode: 'EXTERNAL_VIEWPORT_LOCKED',
+          message: '外部真实浏览器标签页不允许修改视口模式或缩放用户真实 Chrome 窗口，已按真实窗口原始宽高比预览。',
+          viewport: activeTs.extViewport || { width: 1280, height: 800 },
+          mode: 'external'
+        }
+      }
       const vp = opts.viewport
       const customSize = (opts.width && opts.height) ? { width: opts.width, height: opts.height } : null
       const mode = customSize ? 'custom' : vp
@@ -1068,6 +1594,25 @@ export class BrowserManager {
       this.broadcastSessionStates(sessionId)
       return { revoked: false, aiControlledPageId: s.aiControlledPageId }
     }
+    if (ts.source === 'external') {
+      const live = this.relayHub ? this.relayHub.getTab(ts.pageId) : null
+      const title = (live && live.title) || ts.lastTitle || ''
+      const url = (live && live.url) || ts.savedUrl || ''
+      // Record revoked BEFORE clearing aiControlledPageId (which freezes idle baseline if idle, or emits immediately if running)
+      this.contextTracker.recordEvent(s.id, {
+        kind: 'revoked',
+        pageId: ts.pageId,
+        title,
+        url,
+        running: !!s.agentRunning,
+        at: Date.now()
+      })
+      s.aiControlledPageId = null
+      this._releaseExternalLock(ts.pageId, s.id)
+      this.hideCursor(sessionId)
+      this.broadcastSessionStates(sessionId)
+      return { revoked: true, aiControlledPageId: null, source: 'external' }
+    }
     let title = ''
     let url = ts.savedUrl || ''
     try {
@@ -1090,6 +1635,26 @@ export class BrowserManager {
     const targetTs = this._getTabState(s, pageId)
     if (!targetTs) return
     if (s.aiControlledPageId === targetTs.pageId) return
+    if (targetTs.source === 'external') {
+      const live = this.relayHub ? this.relayHub.getTab(targetTs.pageId) : null
+      if (!live || live.visibility !== 'VISIBLE') return
+      await this.relayHub.rpc(targetTs.pageId, 'input', {
+        kind: msg.kind,
+        eventType: msg.eventType,
+        x: msg.x,
+        y: msg.y,
+        button: msg.button || 'left',
+        clickCount: msg.clickCount,
+        modifiers: msg.modifiers || 0,
+        deltaX: msg.deltaX,
+        deltaY: msg.deltaY,
+        key: msg.key,
+        code: msg.code,
+        text: msg.text,
+        keyCode: msg.keyCode
+      }).catch(() => {})
+      return
+    }
     const page = await this.ensureStarted(sessionId, { pageId, fromUi: true })
     const ts = this._getTabState(s, pageId) || targetTs
     if (!ts || !ts.cdp || page.isClosed()) return
@@ -1141,6 +1706,17 @@ export class BrowserManager {
   async handlePick(sessionId, pageId, msg) {
     const s = this._getSession(sessionId)
     const ts = this._getTabState(s, pageId) || this._getAiControlledTabState(s)
+    if (ts && ts.source === 'external') {
+      const live = this.relayHub ? this.relayHub.getTab(ts.pageId) : null
+      if (!live || live.visibility !== 'VISIBLE') return null
+      return this.relayHub.rpc(ts.pageId, 'pick', {
+        action: String((msg && msg.action) || '').trim(),
+        x: msg && msg.x,
+        y: msg && msg.y,
+        deltaY: Number(msg && msg.deltaY) || 0,
+        key: String((msg && msg.key) || '')
+      }).catch(() => null)
+    }
     if (!this._isPageAlive(ts)) return null
     const page = ts.page
     const action = String((msg && msg.action) || '').trim()
@@ -1354,6 +1930,14 @@ export class BrowserManager {
   }
 
   async _openInner(s, sessionId, url, opts = {}) {
+      const explicitExtTs = opts.pageId ? this._getTabState(s, opts.pageId) : null
+      const controlledTs = this._getAiControlledTabState(s)
+      const targetExtTs = (explicitExtTs && explicitExtTs.source === 'external')
+        ? explicitExtTs
+        : (!opts.pageId && controlledTs && controlledTs.source === 'external' ? controlledTs : null)
+      if (targetExtTs) {
+        return this._externalNavigate(s, targetExtTs, url)
+      }
       if (opts.viewport) {
         if (typeof opts.viewport === 'string') {
           await this.setViewportMode(opts.viewport)
@@ -1461,18 +2045,33 @@ export class BrowserManager {
 
   async navigateNav(sessionId, pageId, action) {
     const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, pageId)
+    if (ts && ts.source === 'external') {
+      const check = this._checkExternalActionable(s, ts, { consumeOnFail: false })
+      if (!check.ok) return check
+      const res = await this.relayHub.rpc(ts.pageId, 'nav', { action })
+      if (res && res.url) ts.savedUrl = res.url
+      if (res && res.title) ts.lastTitle = res.title
+      this.broadcastTabState(s, ts)
+      return res || { url: ts.savedUrl, title: ts.lastTitle }
+    }
     const page = await this.ensureStarted(sessionId, { pageId, fromUi: true })
     if (action === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'forward') await page.goForward({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
     else if (action === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
-    const ts = this._getTabState(s, pageId)
-    if (ts) this.broadcastTabState(s, ts)
+    const tsAfter = this._getTabState(s, pageId)
+    if (tsAfter) this.broadcastTabState(s, tsAfter)
     return { url: page.url(), title: await page.title().catch(() => '') }
   }
 
   async snapshot(sessionId, opts = {}) {
-    if (!this._getAiControlledTabState(this._getSession(sessionId))) {
+    const s0 = this._getSession(sessionId)
+    const ctrlTs = this._getAiControlledTabState(s0)
+    if (!ctrlTs) {
       return { ok: false, message: NO_AI_CONTROL_MESSAGE }
+    }
+    if (ctrlTs.source === 'external') {
+      return this._withAiLock(sessionId, 'snapshot', (s) => this._externalSnapshot(s, ctrlTs, opts))
     }
     return this._withAiLock(sessionId, 'snapshot', async (s) => {
       const page = await this.ensureStarted(sessionId)
@@ -1669,8 +2268,13 @@ export class BrowserManager {
     if (!Array.isArray(steps) || steps.length === 0) {
       throw new Error('steps must be a non-empty array')
     }
-    if (!this._getAiControlledTabState(this._getSession(sessionId))) {
+    const s0 = this._getSession(sessionId)
+    const ctrlTs = this._getAiControlledTabState(s0)
+    if (!ctrlTs) {
       return { ok: false, message: NO_AI_CONTROL_MESSAGE }
+    }
+    if (ctrlTs.source === 'external') {
+      return this._withAiLock(sessionId, `act (${steps.length} steps)`, (s) => this._externalAct(s, ctrlTs, steps))
     }
     return this._withAiLock(sessionId, `act (${steps.length} steps)`, async (s) => {
       const page = await this.ensureStarted(sessionId)
@@ -1682,7 +2286,7 @@ export class BrowserManager {
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i] || {}
           const action = String(step.action || '').trim()
-          const defaultTimeout = action === 'wait' ? 4500 : 1000
+          const defaultTimeout = (action === 'wait' || action === 'upload' || action === 'set_files') ? 4500 : 1000
           const timeout = clampInt(step.timeoutMs, 300, 30000, defaultTimeout)
           const t0 = Date.now()
           try {
@@ -1901,6 +2505,82 @@ export class BrowserManager {
               ...(step.promptText !== undefined ? { promptText: String(step.promptText) } : {})
             })
             results.push({ index: i, action, ok: true, queued: s.pendingDialog.length, ms: Date.now() - t0 })
+          } else if (action === 'upload' || action === 'set_files') {
+            const rawFiles = step.files !== undefined ? step.files : step.file
+            if (rawFiles === undefined || rawFiles === null) {
+              throw new Error('Step "upload" requires files (file path or array of file paths)')
+            }
+            const list = Array.isArray(rawFiles) ? rawFiles : [rawFiles]
+            const resolvedPaths = []
+            for (const item of list) {
+              const pStr = String(item || '').trim()
+              if (!pStr) throw new Error('Step "upload" contains an empty file path')
+              const abs = resolve(pStr)
+              if (!existsSync(abs)) {
+                throw new Error(`File not found for upload: ${abs}`)
+              }
+              const fstat = statSync(abs)
+              if (!fstat.isFile()) {
+                throw new Error(`Upload path is not a regular file: ${abs}`)
+              }
+              resolvedPaths.push(abs)
+            }
+            const ts = this._getAiControlledTabState(s)
+            let uploadMode = 'direct'
+            if (step.selector || step.role || step.text) {
+              const loc = this._resolveLocator(page, step, false)
+              await loc.waitFor({ state: 'attached', timeout })
+              const isFileInput = await loc.evaluate((el) => {
+                return el.tagName.toLowerCase() === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file'
+              }).catch(() => false)
+              if (isFileInput) {
+                const b = await loc.boundingBox({ timeout: 200 }).catch(() => null)
+                if (b) {
+                  await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, `browser_act · 上传 ${resolvedPaths.length} 个文件`, true, glideMs, 'pointer')
+                }
+                await loc.setInputFiles(resolvedPaths, { timeout })
+              } else {
+                uploadMode = 'filechooser'
+                const visLoc = this._resolveLocator(page, step, true)
+                const b = await visLoc.boundingBox({ timeout })
+                if (!b) throw new Error(`Visible element not found for upload trigger: ${targetDesc || '(unknown)'}`)
+                await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, `browser_act · 点击上传 ${resolvedPaths.length} 个文件`, true, glideMs, 'pointer')
+                if (ts) ts._aiUploading = true
+                try {
+                  const [fc] = await Promise.all([
+                    page.waitForEvent('filechooser', { timeout }),
+                    visLoc.click({ timeout })
+                  ])
+                  await fc.setFiles(resolvedPaths)
+                } finally {
+                  if (ts) ts._aiUploading = false
+                }
+              }
+            } else if (typeof step.x === 'number' && typeof step.y === 'number') {
+              uploadMode = 'filechooser'
+              await this.emitCursor(sessionId, step.x, step.y, `browser_act · 点击上传 ${resolvedPaths.length} 个文件`, true, glideMs, 'pointer')
+              if (ts) ts._aiUploading = true
+              try {
+                const [fc] = await Promise.all([
+                  page.waitForEvent('filechooser', { timeout }),
+                  page.mouse.click(step.x, step.y)
+                ])
+                await fc.setFiles(resolvedPaths)
+              } finally {
+                if (ts) ts._aiUploading = false
+              }
+            } else {
+              throw new Error('Step "upload" requires selector, role, text, or (x, y) coordinates')
+            }
+            results.push({
+              index: i,
+              action,
+              ok: true,
+              mode: uploadMode,
+              count: resolvedPaths.length,
+              files: resolvedPaths.map((fp) => basename(fp)),
+              ms: Date.now() - t0
+            })
           } else {
             throw new Error(`Unsupported action: ${action}`)
           }
@@ -1943,8 +2623,13 @@ export class BrowserManager {
   }
 
   async screenshot(sessionId, opts = {}) {
-    if (!this._getAiControlledTabState(this._getSession(sessionId))) {
+    const s0 = this._getSession(sessionId)
+    const ctrlTs = this._getAiControlledTabState(s0)
+    if (!ctrlTs) {
       return { ok: false, message: NO_AI_CONTROL_MESSAGE }
+    }
+    if (ctrlTs.source === 'external') {
+      return this._withAiLock(sessionId, 'screenshot', (s) => this._externalScreenshot(s, ctrlTs, opts))
     }
     return this._withAiLock(sessionId, 'screenshot', async (s) => {
       await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_screenshot · 截图', false, false, 'pointer')
@@ -1979,8 +2664,686 @@ export class BrowserManager {
       this.context = null
       try { await ctx.close() } catch {}
     }
+    this.contextTracker.dispose()
+    for (const unsub of this._relayUnsubs) {
+      try { unsub() } catch {}
+    }
+    this._relayUnsubs = []
+    this.externalLocks.clear()
     this.sessions.clear()
     this.controlClients.clear()
     this._pendingControlEvents.clear()
+  }
+
+  // ============================================================================
+  // External Real Browser (Chrome Extension Relay) Backend
+  // ============================================================================
+
+  attachRelayHub(hub) {
+    for (const unsub of this._relayUnsubs) {
+      try { unsub() } catch {}
+    }
+    this._relayUnsubs = []
+    this.relayHub = hub || null
+    if (!hub) return
+
+    this._relayUnsubs.push(
+      hub.on('instanceConnected', () => {
+        for (const s of this.sessions.values()) {
+          for (const ts of s.tabStates) {
+            if (ts.source === 'external') {
+              this._refreshExternalTabState(ts)
+              this._syncExternalWatch(ts)
+            }
+          }
+          this.broadcastSessionStates(s.id)
+        }
+      }),
+
+      hub.on('instanceDisconnected', (instanceId) => {
+        const now = Date.now()
+        for (const s of this.sessions.values()) {
+          let touched = false
+          for (const ts of s.tabStates) {
+            if (ts.source !== 'external' || ts.extInstanceId !== instanceId) continue
+            touched = true
+            ts.extVisibility = 'DISCONNECTED'
+            ts.extAvailable = false
+            ts.extUnavailableReason = 'extension_disconnected'
+            ts.screencastActive = false
+            ts.lastFrame = null
+            // Keep aiControlledPageId (suspended placeholder) so it can recover or AI can call tab_close
+            if (s.aiControlledPageId === ts.pageId) {
+              this.contextTracker.recordEvent(s.id, {
+                kind: 'disconnected',
+                pageId: ts.pageId,
+                title: ts.lastTitle,
+                url: ts.savedUrl,
+                running: !!s.agentRunning,
+                at: now
+              })
+            }
+          }
+          if (touched || s.tabStates.length > 0) this.broadcastSessionStates(s.id)
+        }
+      }),
+
+      hub.on('tabVisibility', (pageId, ev) => {
+        const vis = ev.visibility
+        for (const s of this.sessions.values()) {
+          const ts = this._getTabState(s, pageId)
+          if (!ts || ts.source !== 'external') continue
+          ts.extVisibility = vis
+          ts.extAvailable = vis === 'VISIBLE'
+          ts.extUnavailableReason = vis === 'VISIBLE' ? null : vis.toLowerCase()
+          if (ev.url) ts.savedUrl = ev.url
+          if (ev.title) ts.lastTitle = ev.title
+          if (ev.width > 0 && ev.height > 0) ts.extViewport = { width: ev.width, height: ev.height }
+
+          if (vis !== 'VISIBLE') {
+            ts.lastFrame = null
+            ts.screencastActive = false
+            if (this.relayHub) this.relayHub.setWatch(pageId, false)
+          } else {
+            this._syncExternalWatch(ts)
+          }
+
+          if (s.aiControlledPageId === pageId) {
+            this.contextTracker.recordEvent(s.id, {
+              kind: 'visibility',
+              status: vis,
+              pageId,
+              title: ts.lastTitle,
+              url: ts.savedUrl,
+              running: !!s.agentRunning,
+              at: ev.timestamp || Date.now()
+            })
+          }
+          this.broadcastTabState(s, ts)
+        }
+      }),
+
+      hub.on('tabUrlChanged', (pageId, ev) => {
+        for (const s of this.sessions.values()) {
+          const ts = this._getTabState(s, pageId)
+          if (!ts || ts.source !== 'external') continue
+          ts.savedUrl = ev.toUrl || ts.savedUrl
+          if (ev.title) ts.lastTitle = ev.title
+          if (s.aiControlledPageId === pageId) {
+            this.contextTracker.recordEvent(s.id, {
+              kind: 'url',
+              pageId,
+              fromUrl: ev.fromUrl,
+              toUrl: ev.toUrl,
+              title: ts.lastTitle,
+              running: !!s.agentRunning,
+              at: ev.timestamp || Date.now()
+            })
+          }
+          this.broadcastTabState(s, ts)
+        }
+      }),
+
+      hub.on('tabClosed', (pageId, ev) => {
+        this._releaseExternalLock(pageId)
+        for (const s of this.sessions.values()) {
+          const ts = this._getTabState(s, pageId)
+          if (!ts || ts.source !== 'external') continue
+          ts.extVisibility = 'CLOSED'
+          ts.extAvailable = false
+          ts.extUnavailableReason = 'tab_closed'
+          ts.screencastActive = false
+          ts.lastFrame = null
+          // tab_closed immediately releases AI focus & freezes idle tracker; NEVER auto-close sidebar!
+          if (s.aiControlledPageId === pageId) {
+            this.contextTracker.recordEvent(s.id, {
+              kind: 'tab_closed',
+              pageId,
+              title: ev.title || ts.lastTitle,
+              url: ev.url || ts.savedUrl,
+              running: !!s.agentRunning,
+              at: ev.timestamp || Date.now()
+            })
+            s.aiControlledPageId = null
+          }
+          this.broadcastTabState(s, ts)
+        }
+      }),
+
+      hub.on('tabsChanged', () => {
+        for (const s of this.sessions.values()) {
+          for (const ts of s.tabStates) {
+            if (ts.source !== 'external') continue
+            this._refreshExternalTabState(ts)
+            this._syncExternalWatch(ts)
+          }
+        }
+        this.broadcastAllStates()
+      }),
+
+      hub.on('frame', (pageId, ev) => {
+        const buf = Buffer.from(ev.data, 'base64')
+        for (const s of this.sessions.values()) {
+          const ts = this._getTabState(s, pageId)
+          if (!ts || ts.source !== 'external') continue
+          // Iron rule: stream ONLY when connected && sidebar watching && visibility === VISIBLE
+          if (!ts.extAvailable || ts.extVisibility !== 'VISIBLE' || !this._hasVisibleClient(ts)) continue
+          if (ev.meta && ev.meta.width > 0 && ev.meta.height > 0) {
+            ts.extViewport = { width: ev.meta.width, height: ev.meta.height }
+          }
+          ts.lastFrame = { data: ev.data, buf, meta: ev.meta }
+          for (const c of ts.clients) {
+            if (!c.visible) continue
+            try {
+              if (typeof c.sendBinary === 'function') c.sendBinary(buf)
+              else c.send({ type: 'frame', data: ev.data, meta: ev.meta })
+            } catch {}
+          }
+        }
+      })
+    )
+  }
+
+  _acquireExternalLock(extPageId, sessionId) {
+    const holder = this.externalLocks.get(extPageId)
+    if (holder && holder !== sessionId) {
+      const err = new Error(`External tab ${extPageId} is currently locked by another session (${holder})`)
+      err.code = 'EXTERNAL_TAB_LOCKED'
+      err.lockedBySessionId = holder
+      throw err
+    }
+    this.externalLocks.set(extPageId, sessionId)
+  }
+
+  _releaseExternalLock(extPageId, sessionId = null) {
+    const holder = this.externalLocks.get(extPageId)
+    if (!holder) return
+    if (!sessionId || holder === sessionId) {
+      this.externalLocks.delete(extPageId)
+    }
+  }
+
+  _refreshExternalTabState(ts) {
+    if (!ts || ts.source !== 'external') return
+    const live = this.relayHub ? this.relayHub.getTab(ts.pageId) : null
+    const conn = !!(ts.extInstanceId && this.relayHub && this.relayHub.isInstanceConnected(ts.extInstanceId))
+    ts.extVisibility = live ? live.visibility : (conn ? 'CLOSED' : 'DISCONNECTED')
+    ts.extAvailable = !!(conn && live && live.visibility === 'VISIBLE')
+    ts.extUnavailableReason = !conn
+      ? 'extension_disconnected'
+      : !live
+        ? 'tab_closed'
+        : live.visibility === 'VISIBLE'
+          ? null
+          : live.visibility.toLowerCase()
+    if (live) {
+      if (live.url) ts.savedUrl = live.url
+      if (live.title) ts.lastTitle = live.title
+      if (typeof live.muted === 'boolean') ts.muted = live.muted
+      if (live.width > 0 && live.height > 0) ts.extViewport = { width: live.width, height: live.height }
+    }
+  }
+
+  _syncExternalWatch(ts) {
+    if (!ts || ts.source !== 'external' || !this.relayHub) return
+    const live = this.relayHub.getTab(ts.pageId)
+    const conn = !!(ts.extInstanceId && this.relayHub.isInstanceConnected(ts.extInstanceId))
+    // Streaming unique condition: connected && sidebar watching && B(T) === VISIBLE
+    const want = !!(conn && live && live.visibility === 'VISIBLE' && this._hasVisibleClient(ts))
+    if (want !== ts.screencastActive) {
+      ts.screencastActive = want
+      this.relayHub.setWatch(ts.pageId, want, {
+        quality: this.screencastQuality,
+        maxWidth: MAX_SCREENCAST_WIDTH,
+        maxHeight: MAX_SCREENCAST_HEIGHT
+      })
+    }
+  }
+
+  _currentExternalStatusForBaseline(ts) {
+    this._refreshExternalTabState(ts)
+    if (ts.extUnavailableReason === 'extension_disconnected') return 'EXTENSION_DISCONNECTED'
+    if (ts.extUnavailableReason === 'tab_closed') return 'TAB_CLOSED'
+    return ts.extVisibility || 'VISIBLE'
+  }
+
+  _captureExternalIdleBaseline(s) {
+    const ts = this._getAiControlledTabState(s)
+    if (!ts || ts.source !== 'external') {
+      this.contextTracker.clearBaseline(s.id)
+      return
+    }
+    const pageStatus = this._currentExternalStatusForBaseline(ts)
+    this.contextTracker.captureIdleBaseline(s.id, {
+      pageId: ts.pageId,
+      pageStatus,
+      url: ts.savedUrl || '',
+      title: ts.lastTitle || ''
+    })
+  }
+
+  flushIdleContextDiff(sessionId, now = Date.now()) {
+    const s = this._getSession(sessionId)
+    const ts = this._getAiControlledTabState(s)
+    const current = (ts && ts.source === 'external')
+      ? {
+          pageId: ts.pageId,
+          pageStatus: this._currentExternalStatusForBaseline(ts),
+          aiControlled: true,
+          url: ts.savedUrl || '',
+          title: ts.lastTitle || ''
+        }
+      : {
+          pageId: null,
+          pageStatus: 'NONE',
+          aiControlled: false,
+          url: '',
+          title: ''
+        }
+    return this.contextTracker.flushIdleDiff(s.id, current, now)
+  }
+
+  async activateExternalTabForeground(sessionId, pageId) {
+    const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, pageId)
+    if (!ts || ts.source !== 'external' || !this.relayHub) {
+      return { ok: false, errorCode: 'NOT_EXTERNAL_TAB' }
+    }
+    return this.relayHub.rpc(ts.pageId, 'activate_tab', { focusWindow: true })
+  }
+
+  async setTabMuted(sessionId, pageId, muted) {
+    const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, pageId)
+    if (!ts) return { ok: false }
+    const nextMuted = !!muted
+    ts.muted = nextMuted
+    if (ts.source === 'external') {
+      if (this.relayHub) {
+        await this.relayHub.rpc(ts.pageId, 'set_muted', { muted: nextMuted }).catch(() => {})
+      }
+    } else if (this._isPageAlive(ts)) {
+      await ts.page.evaluate((m) => {
+        window.__dshAbMuted = !!m
+        const apply = () => {
+          document.querySelectorAll('audio, video').forEach((el) => { el.muted = !!window.__dshAbMuted })
+        }
+        apply()
+        if (!window.__dshAbMuteObs && document.documentElement) {
+          window.__dshAbMuteObs = new MutationObserver(() => apply())
+          window.__dshAbMuteObs.observe(document.documentElement, { childList: true, subtree: true })
+        }
+      }, nextMuted).catch(() => {})
+    }
+    this.broadcastSessionStates(s.id)
+    return { ok: true, muted: nextMuted }
+  }
+
+  async openExternalTabInSidebar(sessionId, extPageId, { focusForeground = false } = {}) {
+    if (!isExternalPageId(extPageId)) {
+      throw new Error(`Invalid external pageId: ${extPageId}`)
+    }
+    const s = this._getSession(sessionId)
+    let ts = this._getTabState(s, extPageId)
+    if (!ts) {
+      ts = this._newTabState(s, extPageId, { source: 'external' })
+    }
+    ts.sidebarOpen = true
+    if (ts.muted === undefined) {
+      ts.muted = true
+      if (this.relayHub) {
+        this.relayHub.rpc(extPageId, 'set_muted', { muted: true }).catch(() => {})
+      }
+    }
+    if (focusForeground && this.relayHub) {
+      await this.relayHub.rpc(extPageId, 'activate_tab', { focusWindow: true }).catch(() => {})
+    }
+    this._refreshExternalTabState(ts)
+    this.notifyAutoOpen(s.id, ts.pageId)
+    this.notifyFocusTab(s.id, ts.pageId)
+    this._syncExternalWatch(ts)
+    this.broadcastSessionStates(s.id)
+    return this.getState(s.id, ts.pageId)
+  }
+
+  _checkExternalActionable(s, ts, { consumeOnFail = true } = {}) {
+    this._refreshExternalTabState(ts)
+    if (ts.extAvailable && ts.extVisibility === 'VISIBLE') {
+      return { ok: true }
+    }
+    const reason = ts.extUnavailableReason || 'bg_tab'
+    const codeMap = {
+      extension_disconnected: 'EXTENSION_DISCONNECTED',
+      tab_closed: 'TAB_CLOSED',
+      bg_tab: 'EXTERNAL_TAB_BG',
+      minimized: 'EXTERNAL_WINDOW_MINIMIZED'
+    }
+    const msgMap = {
+      extension_disconnected: '真实浏览器扩展已断开连接，当前外部页不可操作。请向用户确认是否重新开启扩展，或调用 browser_snapshot 查看占位页后用 browser_act 点击「关闭此标签页」（也可调用 browser_control(action="tab_close")）。',
+      tab_closed: '该真实浏览器标签页已关闭。请停止对其操作，可调用 browser_snapshot 查看占位页后用 browser_act 点击「关闭此标签页」（或调用 browser_control(action="tab_close") / browser_control(action="tab_list")）。',
+      bg_tab: '该真实浏览器标签页当前在 Chrome 后台（BG_TAB），已暂停交互。可调用 browser_snapshot 查看侧栏占位页，并用 browser_act 点击「切回前台」或「关闭此标签页」按钮。',
+      minimized: '该真实浏览器标签页所属 Chrome 窗口已最小化（MINIMIZED），已暂停交互。可调用 browser_snapshot 查看侧栏占位页，并用 browser_act 点击「切回前台」或「关闭此标签页」按钮。'
+    }
+    if (consumeOnFail) {
+      this.contextTracker.consumeByToolError(s.id, ts.pageId, reason)
+    }
+    return {
+      ok: false,
+      source: 'external',
+      pageId: ts.pageId,
+      available: false,
+      reason,
+      errorCode: codeMap[reason] || 'EXTERNAL_TAB_UNAVAILABLE',
+      message: msgMap[reason] || '外部浏览器页面当前不可用。'
+    }
+  }
+
+  async _externalNavigate(s, ts, url) {
+    const check = this._checkExternalActionable(s, ts, { consumeOnFail: true })
+    if (!check.ok) return check
+    const targetUrl = String(url || '').trim()
+    if (!targetUrl) throw new Error('url is required')
+    const res = await this.relayHub.rpc(ts.pageId, 'navigate', { url: targetUrl })
+    if (res && res.url) ts.savedUrl = res.url
+    if (res && res.title) ts.lastTitle = res.title
+    this.broadcastTabState(s, ts)
+    return {
+      source: 'external',
+      pageId: ts.pageId,
+      url: (res && res.url) || targetUrl,
+      title: (res && res.title) || ts.lastTitle || '',
+      viewport: { ...(ts.extViewport || { width: 1280, height: 800 }), mode: 'external' }
+    }
+  }
+
+  setExternalPlaceholderLayout(sessionId, pageId, layout) {
+    const s = this._getSession(sessionId)
+    const ts = this._getTabState(s, pageId)
+    if (!ts || ts.source !== 'external' || !layout || typeof layout !== 'object') return
+    const width = Number(layout.width)
+    const height = Number(layout.height)
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return
+    const sanitizeBox = (b) => {
+      if (!b || typeof b !== 'object') return null
+      const x = Number(b.x), y = Number(b.y), w = Number(b.w), h = Number(b.h)
+      if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null
+      return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) }
+    }
+    const rawBtns = layout.buttons && typeof layout.buttons === 'object' ? layout.buttons : {}
+    ts.extPlaceholderLayout = {
+      width: Math.round(width),
+      height: Math.round(height),
+      buttons: {
+        focus_foreground: sanitizeBox(rawBtns.focus_foreground),
+        close_tab: sanitizeBox(rawBtns.close_tab)
+      }
+    }
+  }
+
+  _getExternalPlaceholderBoxes(ts) {
+    const lay = ts && ts.extPlaceholderLayout
+    const vp = (lay && lay.width > 0 && lay.height > 0)
+      ? { width: lay.width, height: lay.height, mode: 'external-placeholder' }
+      : { ...(ts.extViewport || { width: 1280, height: 800 }), mode: 'external-placeholder' }
+    const cx = Math.round(vp.width / 2)
+    const cy = Math.round(vp.height / 2) + 28
+    const focusBox = (lay && lay.buttons && lay.buttons.focus_foreground)
+      || { x: cx - 110, y: cy - 14, w: 96, h: 28 }
+    const closeBox = (lay && lay.buttons && lay.buttons.close_tab)
+      || { x: cx + 4, y: cy - 14, w: 108, h: 28 }
+    return { vp, focusBox, closeBox }
+  }
+
+  _buildExternalPlaceholderSnapshot(ts, check) {
+    const reason = check.reason || 'bg_tab'
+    const copyMap = {
+      bg_tab: {
+        title: '页面当前在后台标签页',
+        statusText: '当前真实浏览器标签页处于浏览器后台（BG_TAB），画面与原网页交互已暂停。',
+        canFocus: true
+      },
+      minimized: {
+        title: '浏览器窗口已最小化',
+        statusText: '当前真实浏览器标签页所属窗口已最小化（MINIMIZED），画面与原网页交互已暂停。',
+        canFocus: true
+      },
+      extension_disconnected: {
+        title: '真实浏览器扩展未连接',
+        statusText: 'DSH AI Browser Relay 扩展当前已断开连接，无法继续控制该真实浏览器标签页。',
+        canFocus: false
+      },
+      tab_closed: {
+        title: '真实浏览器标签页已关闭',
+        statusText: '用户在真实浏览器中已关闭该标签页，无法继续操作原网页。',
+        canFocus: false
+      }
+    }
+    const copy = copyMap[reason] || copyMap.bg_tab
+    const { vp, focusBox, closeBox } = this._getExternalPlaceholderBoxes(ts)
+    const items = []
+    if (copy.canFocus) {
+      items.push({
+        tag: 'button',
+        role: 'button',
+        selector: 'button[data-dsh-ext-action="focus_foreground"]',
+        text: '切回前台',
+        box: focusBox
+      })
+    }
+    items.push({
+      tag: 'button',
+      role: 'button',
+      selector: 'button[data-dsh-ext-action="close_tab"]',
+      text: '关闭此标签页',
+      box: closeBox
+    })
+    const aiNotice = copy.canFocus
+      ? `【仅 AI 可见】当前展示的是侧栏虚拟占位页，而非原网页内容。${copy.statusText}如果需要继续操作原网页，可以直接用 browser_act(action="click") 点击下方「切回前台」按钮（selector: button[data-dsh-ext-action="focus_foreground"]）；如果不再需要，可直接用 browser_act(action="click") 点击「关闭此标签页」按钮（selector: button[data-dsh-ext-action="close_tab"]）。`
+      : `【仅 AI 可见】当前展示的是侧栏虚拟占位页，而非原网页内容。${copy.statusText}如果不再需要保留此侧栏标签页，可以直接用 browser_act(action="click") 点击下方「关闭此标签页」按钮（selector: button[data-dsh-ext-action="close_tab"]）。`
+    return {
+      source: 'external',
+      pageId: ts.pageId,
+      placeholder: true,
+      available: false,
+      reason,
+      errorCode: check.errorCode,
+      url: ts.savedUrl || '',
+      title: copy.title,
+      statusText: copy.statusText,
+      aiNotice,
+      scroll: { x: 0, y: 0, h: vp.height },
+      viewport: vp,
+      items
+    }
+  }
+
+  _matchExternalPlaceholderStep(step, canFocus, ts) {
+    if (!step || typeof step !== 'object') return null
+    const action = String(step.action || '').trim()
+    if (action === 'text') return 'read_text'
+    if (action !== 'click') return null
+    const sel = String(step.selector || '').trim().toLowerCase()
+    const txt = String(step.text || step.name || '').trim()
+    if (sel.includes('focus_foreground') || sel.includes('ext-focus-foreground') || txt.includes('切回前台')) {
+      return canFocus ? 'focus_foreground' : null
+    }
+    if (sel.includes('close_tab') || sel.includes('ext-close-placeholder') || txt.includes('关闭此标签页') || txt.includes('关闭此占位标签页')) {
+      return 'close_tab'
+    }
+    if (!sel && !txt && typeof step.x === 'number' && typeof step.y === 'number') {
+      const { focusBox, closeBox } = this._getExternalPlaceholderBoxes(ts)
+      const hit = (b) => b && step.x >= b.x && step.x <= b.x + b.w && step.y >= b.y && step.y <= b.y + b.h
+      if (canFocus && hit(focusBox)) return 'focus_foreground'
+      if (hit(closeBox)) return 'close_tab'
+    }
+    return null
+  }
+
+  async _externalSnapshot(s, ts, opts = {}) {
+    const check = this._checkExternalActionable(s, ts, { consumeOnFail: true })
+    if (!check.ok) {
+      return this._buildExternalPlaceholderSnapshot(ts, check)
+    }
+    const data = await this.relayHub.rpc(ts.pageId, 'snapshot', {
+      maxItems: clampInt(opts.maxItems, 10, 300, 120),
+      selector: opts.selector ? String(opts.selector).trim() : '',
+      includeScreenshot: !!opts.includeScreenshot
+    })
+    if (data && data.url) ts.savedUrl = data.url
+    if (data && data.title) ts.lastTitle = data.title
+    const out = {
+      source: 'external',
+      pageId: ts.pageId,
+      ...data,
+      viewport: { ...(ts.extViewport || { width: 1280, height: 800 }), mode: 'external' }
+    }
+    if (opts.includeScreenshot && data && data.screenshotBase64) {
+      mkdirSync(this.shotsDir, { recursive: true })
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const outPath = join(this.shotsDir, `shot-ext-${stamp}.png`)
+      writeFileSync(outPath, Buffer.from(data.screenshotBase64, 'base64'))
+      delete out.screenshotBase64
+      out.screenshotPath = outPath
+    }
+    return out
+  }
+
+  async _externalAct(s, ts, steps) {
+    const virtualResults = []
+    let startIdx = 0
+    while (startIdx < steps.length) {
+      const check = this._checkExternalActionable(s, ts, { consumeOnFail: true })
+      if (check.ok) break
+      const canFocus = check.reason === 'bg_tab' || check.reason === 'minimized'
+      const step = steps[startIdx]
+      const matched = this._matchExternalPlaceholderStep(step, canFocus, ts)
+      if (!matched) {
+        return check
+      }
+      if (matched === 'read_text') {
+        const snap = this._buildExternalPlaceholderSnapshot(ts, check)
+        virtualResults.push({
+          index: startIdx,
+          action: 'text',
+          ok: true,
+          text: `${snap.title}\n${snap.statusText}\n${snap.aiNotice}`
+        })
+        startIdx += 1
+        continue
+      }
+      const { focusBox, closeBox } = this._getExternalPlaceholderBoxes(ts)
+      if (matched === 'focus_foreground') {
+        await this.emitCursor(s.id, focusBox.x + focusBox.w / 2, focusBox.y + focusBox.h / 2, 'browser_act · 点击 切回前台', true, 240, 'pointer')
+        const res = await this.activateExternalTabForeground(s.id, ts.pageId)
+        this._refreshExternalTabState(ts)
+        if (!ts.extAvailable) {
+          for (let i = 0; i < 5; i++) {
+            await new Promise((r) => setTimeout(r, 40))
+            this._refreshExternalTabState(ts)
+            if (ts.extAvailable) break
+          }
+        }
+        this.notifyFocusTab(s.id, ts.pageId)
+        this._syncExternalWatch(ts)
+        this.broadcastSessionStates(s.id)
+        virtualResults.push({
+          index: startIdx,
+          action: 'click',
+          ok: !!(res && res.ok !== false),
+          virtualAction: 'focus_foreground',
+          x: Math.round(focusBox.x + focusBox.w / 2),
+          y: Math.round(focusBox.y + focusBox.h / 2),
+          available: !!ts.extAvailable,
+          visibility: ts.extVisibility || null
+        })
+        startIdx += 1
+        continue
+      }
+      if (matched === 'close_tab') {
+        await this.emitCursor(s.id, closeBox.x + closeBox.w / 2, closeBox.y + closeBox.h / 2, 'browser_act · 点击 关闭此标签页', true, 240, 'pointer')
+        if (s.tabStates.length <= 1) {
+          await this.closeSession(s.id)
+        } else {
+          await this._closeTabState(s, ts, true)
+          if (s.aiControlledPageId) this.notifyFocusTab(s.id, s.aiControlledPageId)
+        }
+        virtualResults.push({
+          index: startIdx,
+          action: 'click',
+          ok: true,
+          virtualAction: 'close_tab',
+          x: Math.round(closeBox.x + closeBox.w / 2),
+          y: Math.round(closeBox.y + closeBox.h / 2)
+        })
+        return {
+          ok: true,
+          source: 'external',
+          pageId: ts.pageId,
+          externalClosedPlaceholderOnly: true,
+          results: virtualResults
+        }
+      }
+    }
+    if (startIdx >= steps.length) {
+      return {
+        ok: virtualResults.every((r) => r.ok !== false),
+        source: 'external',
+        pageId: ts.pageId,
+        url: ts.savedUrl || '',
+        title: ts.lastTitle || '',
+        results: virtualResults
+      }
+    }
+    const remainingSteps = steps.slice(startIdx)
+    // Resolve upload file paths locally before forwarding to extension DOM.setFileInputFiles
+    const normalizedSteps = remainingSteps.map((step) => {
+      if (!step || (step.action !== 'upload' && step.action !== 'set_files')) return step
+      const rawFiles = step.files !== undefined ? step.files : step.file
+      const list = Array.isArray(rawFiles) ? rawFiles : (rawFiles != null ? [rawFiles] : [])
+      const resolvedPaths = list.map((p) => {
+        const abs = resolve(String(p || '').trim())
+        if (!existsSync(abs)) throw new Error(`File not found for upload: ${abs}`)
+        return abs
+      })
+      return { ...step, files: resolvedPaths }
+    })
+    const res = await this.relayHub.rpc(ts.pageId, 'act', { steps: normalizedSteps }, 60000)
+    if (res && res.url) ts.savedUrl = res.url
+    if (res && res.title) ts.lastTitle = res.title
+    this.broadcastTabState(s, ts)
+    if (virtualResults.length && res && Array.isArray(res.results)) {
+      const shifted = res.results.map((r, idx) => ({ ...r, index: startIdx + idx }))
+      return {
+        source: 'external',
+        pageId: ts.pageId,
+        ...res,
+        results: [...virtualResults, ...shifted]
+      }
+    }
+    return {
+      source: 'external',
+      pageId: ts.pageId,
+      ...(res || { results: virtualResults })
+    }
+  }
+
+  async _externalScreenshot(s, ts, opts = {}) {
+    const check = this._checkExternalActionable(s, ts, { consumeOnFail: true })
+    if (!check.ok) return check
+    const res = await this.relayHub.rpc(ts.pageId, 'screenshot', { fullPage: !!opts.fullPage })
+    if (!res || !res.dataBase64) {
+      throw new Error('External browser screenshot returned empty data')
+    }
+    mkdirSync(this.shotsDir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const outPath = opts.path ? resolve(opts.path) : join(this.shotsDir, `shot-ext-${stamp}.png`)
+    writeFileSync(outPath, Buffer.from(res.dataBase64, 'base64'))
+    return {
+      source: 'external',
+      pageId: ts.pageId,
+      path: outPath,
+      url: res.url || ts.savedUrl || '',
+      viewport: { ...(ts.extViewport || { width: 1280, height: 800 }) }
+    }
   }
 }

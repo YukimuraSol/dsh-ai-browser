@@ -5,12 +5,17 @@
  * and live streams per sessionId, pushes auto-open events to control clients,
  * forwards manual input via CDP, and binds 6 agent tools to exec.agent.session.id.
  */
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { BrowserManager } from './browser-manager.js'
+import { ExternalRelayHub } from './external-relay-hub.js'
+import { RelayClient } from './relay-client.js'
 import { isLocalOrigin } from './origin-policy.js'
 import { UiBlockCaptureBridge } from './ui-block-capture-bridge.js'
 
@@ -19,6 +24,34 @@ export const inject = ['tools', 'webServer']
 
 const WS_PATH = '/ai-browser/ws'
 const HEALTH_PATH = '/ai-browser/health'
+const EXT_INFO_PATH = '/ai-browser/extension/info'
+const EXT_REVEAL_PATH = '/ai-browser/extension/reveal'
+const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
+const EXTENSION_DIR = join(PACKAGE_DIR, 'extension-relay')
+
+function readExtensionVersion() {
+  try {
+    const raw = readFileSync(join(EXTENSION_DIR, 'manifest.json'), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.version === 'string') return parsed.version
+  } catch {}
+  return ''
+}
+
+function revealDirectory(dir) {
+  if (process.platform === 'win32') {
+    const child = spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore', windowsHide: true })
+    child.unref()
+    return
+  }
+  if (process.platform === 'darwin') {
+    const child = spawn('open', [dir], { detached: true, stdio: 'ignore' })
+    child.unref()
+    return
+  }
+  const child = spawn('xdg-open', [dir], { detached: true, stdio: 'ignore' })
+  child.unref()
+}
 
 function resolveDshHome() {
   return process.env.DSH_HOME || process.cwd()
@@ -72,6 +105,31 @@ export function apply(ctx, config = {}) {
   const dshHome = resolveDshHome()
   /** sessionId -> 主会话 agent 实例；标签页控制权变化时用它把通知注入上下文。 */
   const mainAgents = new Map()
+  const relayHub = new ExternalRelayHub()
+  // Standalone local Relay Hub Daemon client: the browser extension no longer
+  // connects to this DSH port directly. This client bootstraps/reuses the shared
+  // loopback daemon and feeds each real Chrome instance into relayHub as a
+  // virtual extension socket, so the hub/BrowserManager/sidebar stay unchanged.
+  const dshInstanceId = `dsh-${(ctx.webServer && ctx.webServer.port) || 'main'}`
+  const relayClient = new RelayClient({
+    packageDir: PACKAGE_DIR,
+    relayHub,
+    dshInstanceId,
+    displayName: config.displayName || dshInstanceId,
+  })
+  relayClient.start().catch(() => {})
+  const injectContextNotice = (sessionId, text) => {
+    if (!text) return
+    try {
+      const agent = mainAgents.get(sessionId)
+      if (!agent || typeof agent.inject !== 'function') return
+      if (isSubagentAgent(agent)) return
+      agent.inject(createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'dsh-ai-browser', summary: 'AI 浏览器状态通知' }
+      }))
+    } catch {}
+  }
   const manager = new BrowserManager({
     executablePath: config.executablePath,
     playwrightPath: config.playwrightPath,
@@ -79,20 +137,18 @@ export function apply(ctx, config = {}) {
     shotsDir: config.shotsDir || join(dshHome, 'ai-browser-shots'),
     browsersDir: config.browsersDir || join(dshHome, 'ai-browser-browsers'),
     defaultViewportMode: config.defaultViewportMode || 'follow',
-    screencastQuality: config.screencastQuality ?? 75,
+    screencastQuality: config.screencastQuality ?? 88,
     maxFps: config.maxFps ?? 15,
+    relayHub,
     // 用户点「中断控制」或关闭 AI 接管的标签页：agent.inject 把状态通知送进上下文。
     // running 时它在最近一步边界被认领；idle 时静默排队，绝不唤醒驱动。
     onControlLost: (info) => {
-      try {
-        const agent = mainAgents.get(info.sessionId)
-        if (!agent || typeof agent.inject !== 'function') return
-        if (isSubagentAgent(agent)) return
-        agent.inject(createUserMessage({
-          content: [{ type: 'text', text: controlLostText(info) }],
-          source: { kind: 'dsh-ai-browser', summary: 'AI 浏览器状态通知' }
-        }))
-      } catch {}
+      injectContextNotice(info.sessionId, controlLostText(info))
+    },
+    // 外部真实浏览器统一上下文通知（运行中即时/防抖 + 休眠基线 Diff；绝不唤醒空闲会话）。
+    onContextNotice: (notice) => {
+      if (!notice || !notice.sessionId || !notice.text) return
+      injectContextNotice(notice.sessionId, notice.text)
     }
   })
 
@@ -105,6 +161,8 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     captureBridge.dispose()
+    try { relayClient.dispose() } catch {}
+    relayHub.dispose()
     manager.dispose().catch(() => {})
   }, 'dsh-ai-browser: dispose browser manager')
 
@@ -179,19 +237,103 @@ export function apply(ctx, config = {}) {
     }, { global: true })
   }
 
-  // Read-only health route
+  // Allow loopback Chrome/Edge/Firefox extension Origins on our anonymous relay WS & health routes
+  // before dsh-client-connection's default Origin check rejects chrome-extension:// with 403.
+  ctx.on('webserver/authorize', (request, policy) => {
+    if (policy !== 'anonymous' || !request || !request.url) return undefined
+    const pathname = request.url.pathname || ''
+    const isRelayWs = request.transport === 'upgrade' && pathname === WS_PATH && request.url.searchParams.get('role') === 'relay'
+    const isExtHealth = pathname === HEALTH_PATH
+    if (!isRelayWs && !isExtHealth) return undefined
+    const rawOrigin = request.headers && request.headers.origin
+    const origin = String(Array.isArray(rawOrigin) ? rawOrigin[0] || '' : rawOrigin || '')
+    if (!/^(chrome-extension|edge-extension|moz-extension|extension):\/\//i.test(origin)) return undefined
+    return isLocalOrigin(request) ? { kind: 'allow' } : { kind: 'deny', status: 403 }
+  }, { prepend: true })
+
+  // Read-only health route (also used by Chrome extension-relay discovery on loopback)
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: HEALTH_PATH,
+    auth: 'anonymous',
     handler: (req, res) => {
+      if (!isLocalOrigin(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden' })
+        return
+      }
       let sid = '__default__'
       try {
         const u = new URL(req.url || '/', 'http://127.0.0.1')
         sid = u.searchParams.get('sessionId') || '__default__'
       } catch {}
-      writeJson(res, 200, { ok: true, service: name, ...manager.getState(sid), captureBridge: captureBridge.getStatus() })
+      const origin = String((req && req.headers && req.headers.origin) || '')
+      const headers = {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store'
+      }
+      if (/^(chrome|edge|moz)-extension:\/\//i.test(origin)) {
+        headers['access-control-allow-origin'] = origin
+      }
+      res.writeHead(200, headers)
+      res.end(JSON.stringify({ ok: true, service: name, ...manager.getState(sid), captureBridge: captureBridge.getStatus() }))
     }
   }), 'dsh-ai-browser: health route')
+
+  // Extension install info & live connected external browsers (for Plugin Detail Card + Real Browser sidebar picker)
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: EXT_INFO_PATH,
+    auth: 'anonymous',
+    handler: (req, res) => {
+      if (!isLocalOrigin(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden' })
+        return
+      }
+      const exists = existsSync(EXTENSION_DIR)
+      const externalBrowsers = relayHub.listExternalBrowsers()
+      const totalTabs = externalBrowsers.reduce((acc, b) => acc + (Array.isArray(b.tabs) ? b.tabs.length : 0), 0)
+      writeJson(res, 200, {
+        ok: true,
+        dir: EXTENSION_DIR,
+        exists,
+        version: readExtensionVersion(),
+        connectedCount: externalBrowsers.length,
+        tabCount: totalTabs,
+        externalBrowsers
+      })
+    }
+  }), 'dsh-ai-browser: extension info route')
+
+  // Reveal fixed extension-relay folder in OS file manager (never accepts user-supplied path)
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: EXT_REVEAL_PATH,
+    auth: 'anonymous',
+    handler: (req, res) => {
+      if (!isLocalOrigin(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden' })
+        return
+      }
+      if (String(req.method || '').toUpperCase() !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method_not_allowed' })
+        return
+      }
+      if (String((req.headers && req.headers['x-dsh-ai-browser-reveal']) || '') !== '1') {
+        writeJson(res, 403, { ok: false, error: 'missing_reveal_header' })
+        return
+      }
+      if (!existsSync(EXTENSION_DIR)) {
+        writeJson(res, 404, { ok: false, error: 'extension_dir_missing', dir: EXTENSION_DIR })
+        return
+      }
+      try {
+        revealDirectory(EXTENSION_DIR)
+        writeJson(res, 200, { ok: true, dir: EXTENSION_DIR })
+      } catch (e) {
+        writeJson(res, 500, { ok: false, error: String((e && e.message) || e) })
+      }
+    }
+  }), 'dsh-ai-browser: extension reveal route')
 
   // Live screencast + input + control WebSocket upgrade
   const wss = new WebSocketServer({ noServer: true })
@@ -201,6 +343,13 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.webServer.registerUpgrade({
     path: WS_PATH,
+    auth: (req) => {
+      try {
+        const u = new URL((req && req.url) || '/', 'http://127.0.0.1')
+        if (u.searchParams.get('role') === 'relay') return 'anonymous'
+      } catch {}
+      return 'required'
+    },
     handler: (req, socket, head) => {
       if (!isLocalOrigin(req)) {
         socket.destroy()
@@ -211,13 +360,23 @@ export function apply(ctx, config = {}) {
         let sid = '__default__'
         let reqPageId = null
         let forceNewTab = false
+        let extInstanceId = ''
         try {
           const u = new URL(req.url || '/', 'http://127.0.0.1')
           role = u.searchParams.get('role') || 'tab'
           sid = u.searchParams.get('sessionId') || '__default__'
           reqPageId = u.searchParams.get('pageId') || null
           forceNewTab = u.searchParams.get('newTab') === '1'
+          extInstanceId = u.searchParams.get('instanceId') || ''
         } catch {}
+
+        if (role === 'relay') {
+          // Extensions must connect to the standalone Relay Hub Daemon (fixed
+          // loopback port) instead of attaching directly to this DSH instance.
+          // The daemon feeds real Chrome tabs into relayHub via relayClient.
+          try { ws.close(4004, 'connect to the local relay daemon instead') } catch {}
+          return
+        }
 
         const client = {
           visible: true,
@@ -259,8 +418,14 @@ export function apply(ctx, config = {}) {
               await manager.open(sid, msg.url, { pageId: boundPageId, fromUi: true })
             } else if (msg.type === 'nav') {
               await manager.navigateNav(sid, boundPageId, msg.action)
+            } else if (msg.type === 'set-muted') {
+              await manager.setTabMuted(sid, boundPageId, !!msg.muted)
             } else if (msg.type === 'viewport') {
-              await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height }, { initOnly: !!msg.initOnly, client })
+              await manager.setViewportMode(msg.mode, { width: msg.width, height: msg.height }, { initOnly: !!msg.initOnly, dpr: msg.dpr, client })
+            } else if (msg.type === 'filechooser-submit') {
+              await manager.resolveFileChooser(sid, boundPageId, msg.requestId, msg.files)
+            } else if (msg.type === 'filechooser-cancel') {
+              await manager.cancelFileChooser(sid, boundPageId, msg.requestId)
             } else if (msg.type === 'revoke-control') {
               // 用户点了「中断控制」：只对当前 AI 接管的那一页生效。
               await manager.revokeControl(sid, boundPageId)
@@ -273,7 +438,18 @@ export function apply(ctx, config = {}) {
             } else if (msg.type === 'pick') {
               const pickRes = await manager.handlePick(sid, boundPageId, msg)
               if (pickRes) client.send(pickRes)
-            } else if (msg.type === 'close') {
+            } else if (msg.type === 'ext-focus-foreground') {
+              const focusRes = await manager.activateExternalTabForeground(sid, boundPageId)
+              if (focusRes && focusRes.ok === false) {
+                client.send({ type: 'error', message: focusRes.message || '无法将真实浏览器标签页切回前台' })
+              }
+            } else if (msg.type === 'ext-placeholder-layout') {
+              manager.setExternalPlaceholderLayout(sid, boundPageId, msg)
+            } else if (msg.type === 'ext-open-tab' && msg.pageId) {
+              await manager.openExternalTabInSidebar(sid, String(msg.pageId), { focusForeground: !!msg.focusForeground })
+            } else if (msg.type === 'ext-switch-builtin') {
+              await manager.manageControl(sid, 'tab_new', {})
+            } else if (msg.type === 'close' || msg.type === 'ext-close-placeholder') {
               await manager.setSidebarClosed(sid, boundPageId, { forceClose: true })
             }
           } catch (err) {
@@ -357,7 +533,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_status',
-    description: 'Check whether the built-in DSH AI browser has active tabs for this session, its current URL, title, global viewport mode/size, the open tabs of this session (each with aiControlled: whether that tab is currently AI-controlled), and aiControlledPageId: the one tab AI controls (null = every tab is a free page the user operates directly). Does not launch the browser if closed.',
+    description: 'Check DSH AI browser state for this session: returns sidebar status (including unavailable placeholder state when viewing an external tab in BG_TAB/MINIMIZED/disconnected/closed), externalBrowsers (connected real Chrome extension relays and their tabs with visibility), merged tabs (builtin + external ext:<instanceId>:<tabId>), and aiControlledPageId (null = every tab is a free page). Does not launch the built-in browser if closed.',
     timeoutMs: 10000,
     parameters: {},
     output: jsonOutput,
@@ -368,7 +544,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_control',
-    description: 'Manage DSH AI browser global viewport mode ("follow", "desktop" 1440x900, "mobile" 390x844 — default is "follow"; switch to "desktop" or "mobile" only when specifically needed; all 3 modes remain switchable even when all sidebars are closed, and "follow" degrades to 1440x900 when no sidebar is open), manage this session\'s tabs ("tab_list" | "tab_switch" | "tab_takeover" | "tab_new" | "tab_close"), or close this session\'s browser tabs ("close"). Only one tab per session can be AI-controlled at a time: browser_open and tab_new take over the page they open; tab_switch and tab_takeover point AI control at an existing tab (including one the user opened or one the user took back); the previously controlled tab becomes a free page. When no tab is AI-controlled, every tab is a free page the user operates directly — take one over with tab_takeover before browser_act / browser_snapshot / browser_screenshot.',
+    description: 'Manage DSH AI browser viewport mode ("follow" | "desktop" | "mobile", builtin tabs only — disabled on external Chrome tabs), manage tabs ("tab_list" | "tab_switch" | "tab_takeover" | "tab_new" | "tab_close"), or close this session\'s sidebar tabs ("close"). Supports both built-in Playwright tabs (source="builtin") and real Chrome extension relay tabs (source="external", pageId="ext:<instanceId>:<tabId>"). At most one session may hold AI control on a given external tab globally (EXTERNAL_TAB_LOCKED if locked by another session). Calling tab_close on an external tab only closes the DSH sidebar tab and releases AI control without closing the user\'s real Chrome tab.',
     timeoutMs: 15000,
     parameters: {
       action: { type: 'string', required: true, description: 'viewport | tab_list | tab_switch | tab_takeover | tab_new | tab_close | close' },
@@ -376,7 +552,7 @@ export function apply(ctx, config = {}) {
       width: { type: 'number', description: 'Optional custom viewport width (paired with height for action="viewport").' },
       height: { type: 'number', description: 'Optional custom viewport height (paired with width for action="viewport").' },
       index: { type: 'number', description: '0-based tab index for "tab_switch", "tab_takeover" or "tab_close".' },
-      pageId: { type: 'string', description: 'Optional tab pageId (from tab_list) for "tab_switch" or "tab_takeover"; takes precedence over index.' }
+      pageId: { type: 'string', description: 'Optional tab pageId (from tab_list) for "tab_switch", "tab_takeover" or "tab_close"; takes precedence over index.' }
     },
     output: jsonOutput,
     execute: async (args, exec) => {
@@ -435,7 +611,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_act',
-    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, select, press, hover, drag (drag splitter/slider from selector or fromX/fromY to toSelector, toX/toY, or dx/dy), mousedown, mousemove, mouseup (any unclosed mousedown auto-releases when browser_act returns unless keepPressed: true), scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt).',
+    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, select, press, hover, drag (drag splitter/slider from selector or fromX/fromY to toSelector, toX/toY, or dx/dy), mousedown, mousemove, mouseup (any unclosed mousedown auto-releases when browser_act returns unless keepPressed: true), scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt), upload (inject local file paths into an <input type="file"> directly or via clicking an upload trigger button without triggering an OS dialog).',
     timeoutMs: 60000,
     parameters: {
       steps: {
@@ -446,7 +622,7 @@ export function apply(ctx, config = {}) {
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { type: 'string', required: true, description: 'click | fill | select | press | hover | drag | mousedown | mousemove | mouseup | scroll | wait | box | text | dialog' },
+            action: { type: 'string', required: true, description: 'click | fill | select | press | hover | drag | mousedown | mousemove | mouseup | scroll | wait | box | text | dialog | upload' },
             selector: { type: 'string', description: 'CSS or Playwright selector (supports :has(), :text-is(); can be combined with text/exact to filter by text; also works with action="scroll" for a nested container).' },
             role: { type: 'string', description: 'ARIA role for getByRole.' },
             name: { type: 'string', description: 'Accessible name paired with role.' },
@@ -463,6 +639,8 @@ export function apply(ctx, config = {}) {
             ms: { type: 'number', description: 'Delay milliseconds for wait (omit when waiting on selector/role/text).' },
             accept: { type: 'boolean', description: 'For action="dialog": true to accept/OK (default), false to dismiss/Cancel.' },
             promptText: { type: 'string', description: 'For action="dialog": text to enter into a prompt() dialog.' },
+            files: { type: 'array', items: { type: 'string' }, description: 'For action="upload": list of local file paths to upload (pass [] to clear selection).' },
+            file: { type: 'string', description: 'For action="upload": single local file path (alternative to files).' },
             button: { type: 'string', description: 'Mouse button for mousedown/mouseup/drag: "left" (default) | "right" | "middle".' },
             keepPressed: { type: 'boolean', description: 'For action="mousedown": true to keep button held across browser_act calls (default false: auto-releases at end of browser_act).' },
             fromX: { type: 'number', description: 'Start X coordinate for drag.' },

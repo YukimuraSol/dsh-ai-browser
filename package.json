@@ -1,6 +1,6 @@
 {
   "name": "dsh-ai-browser",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Playwright/CDP real browser sidebar tab for DSH web with live screencast, tab-level AI control (one aiControlledPageId per session; every other tab is a free page the user operates directly), dual viewport modes, and PTC-friendly batch Locator tools.",
   "license": "MIT",
@@ -15,8 +15,15 @@
     "index.js",
     "client.js",
     "browser-manager.js",
+    "external-relay-hub.js",
+    "external-context-tracker.js",
+    "relay-daemon-core.mjs",
+    "relay-daemon.mjs",
+    "relay-ws-server.mjs",
+    "relay-client.js",
     "origin-policy.js",
     "ui-block-capture-bridge.js",
+    "extension-relay",
     "ws-url-check.mjs",
     "ws-url-guard.mjs",
     "cordis.patch.yml",
@@ -40,12 +47,6 @@
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-host-webserver": "^0.2.2-rc.2 || ^0.3.0-rc.1",
     "@deepseek-ai/dsh-tools": "^0.2.2-rc.2 || ^0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": "^0.2.2-rc.2 || ^0.3.0-rc.1",
-    "dsh-better-sidebar": ">=0.32.0 <0.35.0"
-  },
-  "peerDependenciesMeta": {
-    "dsh-better-sidebar": {
-      "optional": true
-    }
+    "@deepseek-ai/dsh-llm": "^0.2.2-rc.2 || ^0.3.0-rc.1"
   }
 }
