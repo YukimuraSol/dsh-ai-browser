@@ -1092,6 +1092,12 @@ async function connectToDsh() {
       if (msg.type === 'dsh_instances') {
         dshInstances = Array.isArray(msg.instances) ? msg.instances : []
         defaultDshInstanceId = msg.defaultDshInstanceId || null
+        const onlineIds = new Set(dshInstances.map((x) => x && x.dshInstanceId).filter(Boolean))
+        for (const [winId, ownerId] of windowOwners.entries()) {
+          if (ownerId && onlineIds.has(ownerId)) {
+            sendWs({ type: 'assign_window', windowId: winId, dshInstanceId: ownerId })
+          }
+        }
         return
       }
 
