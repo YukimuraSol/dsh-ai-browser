@@ -3016,13 +3016,15 @@ export class BrowserManager {
       extension_disconnected: 'EXTENSION_DISCONNECTED',
       tab_closed: 'TAB_CLOSED',
       bg_tab: 'EXTERNAL_TAB_BG',
-      minimized: 'EXTERNAL_WINDOW_MINIMIZED'
+      minimized: 'EXTERNAL_WINDOW_MINIMIZED',
+      restricted: 'EXTERNAL_PAGE_RESTRICTED'
     }
     const msgMap = {
       extension_disconnected: '真实浏览器扩展已断开连接，当前外部页不可操作。请向用户确认是否重新开启扩展，或调用 browser_snapshot 查看占位页后用 browser_act 点击「关闭此标签页」（也可调用 browser_control(action="tab_close")）。',
       tab_closed: '该真实浏览器标签页已关闭。请停止对其操作，可调用 browser_snapshot 查看占位页后用 browser_act 点击「关闭此标签页」（或调用 browser_control(action="tab_close") / browser_control(action="tab_list")）。',
       bg_tab: '该真实浏览器标签页当前在 Chrome 后台（BG_TAB），已暂停交互。可调用 browser_snapshot 查看侧栏占位页，并用 browser_act 点击「切回前台」或「关闭此标签页」按钮。',
-      minimized: '该真实浏览器标签页所属 Chrome 窗口已最小化（MINIMIZED），已暂停交互。可调用 browser_snapshot 查看侧栏占位页，并用 browser_act 点击「切回前台」或「关闭此标签页」按钮。'
+      minimized: '该真实浏览器标签页所属 Chrome 窗口已最小化（MINIMIZED），已暂停交互。可调用 browser_snapshot 查看侧栏占位页，并用 browser_act 点击「切回前台」或「关闭此标签页」按钮。',
+      restricted: '页面受限（非插件问题）：该页面是浏览器受限页（如 Edge 新标签页），浏览器禁止调试附着与画面抓取。请在浏览器中切换到普通网页。'
     }
     if (consumeOnFail) {
       this.contextTracker.consumeByToolError(s.id, ts.pageId, reason)
@@ -3106,6 +3108,11 @@ export class BrowserManager {
         title: '浏览器窗口已最小化',
         statusText: '当前真实浏览器标签页所属窗口已最小化（MINIMIZED），画面与原网页交互已暂停。',
         canFocus: true
+      },
+      restricted: {
+        title: '页面受限（非插件问题）',
+        statusText: '该页面是浏览器受限页（如 Edge 新标签页），浏览器禁止调试附着与画面抓取。',
+        canFocus: false
       },
       extension_disconnected: {
         title: '真实浏览器扩展未连接',

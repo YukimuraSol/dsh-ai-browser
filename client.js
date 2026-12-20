@@ -1091,13 +1091,20 @@ window.__ModuleLoader__.load({
       var statusText = !st.connected
         ? '连接中…'
         : isExternal
-          ? (st.available ? vpText : (st.unavailableReason === 'bg_tab' ? '后台' : st.unavailableReason === 'minimized' ? '已最小化' : st.unavailableReason === 'tab_closed' ? '已关闭' : '已断开'))
+          ? (st.available ? vpText : (st.unavailableReason === 'bg_tab' ? '后台' : st.unavailableReason === 'minimized' ? '已最小化' : st.unavailableReason === 'restricted' ? '页面受限' : st.unavailableReason === 'tab_closed' ? '已关闭' : '已断开'))
           : st.running
             ? vpText
             : '未启动';
 
       var extUnavailCopy = (function () {
         var r = st.unavailableReason || 'bg_tab';
+        if (r === 'restricted') {
+          return {
+            title: '页面受限（非插件问题）',
+            desc: '该页面是浏览器受限页（例如 Edge 新标签页），浏览器本身禁止调试附着与画面抓取。请在浏览器中切换到普通网页后继续预览。',
+            canFocus: false
+          };
+        }
         if (r === 'minimized') {
           return {
             title: '真实浏览器窗口已最小化',
@@ -1718,7 +1725,7 @@ window.__ModuleLoader__.load({
           });
         }
       }
-      var rank = { VISIBLE: 0, BG_TAB: 1, MINIMIZED: 2, CLOSED: 3 };
+      var rank = { VISIBLE: 0, BG_TAB: 1, MINIMIZED: 2, RESTRICTED: 3, CLOSED: 4 };
       list.sort(function (a, b) {
         var ra = rank[a.visibility] != null ? rank[a.visibility] : 9;
         var rb = rank[b.visibility] != null ? rank[b.visibility] : 9;
@@ -1804,6 +1811,7 @@ window.__ModuleLoader__.load({
       var visLabel = function (v) {
         if (v === 'VISIBLE') return { text: '前台可见', color: '#10b981' };
         if (v === 'MINIMIZED') return { text: '已最小化', color: '#f59e0b' };
+        if (v === 'RESTRICTED') return { text: '页面受限（非插件问题）', color: '#f59e0b' };
         return { text: '后台标签页', color: '#94a3b8' };
       };
 

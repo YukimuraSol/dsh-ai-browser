@@ -34,7 +34,7 @@ export function parseExternalPageId(pageId) {
 
 function normalizeVisibility(raw) {
   const v = String(raw || '').toUpperCase()
-  if (v === 'VISIBLE' || v === 'BG_TAB' || v === 'MINIMIZED' || v === 'CLOSED') return v
+  if (v === 'VISIBLE' || v === 'BG_TAB' || v === 'MINIMIZED' || v === 'RESTRICTED' || v === 'CLOSED') return v
   return 'BG_TAB'
 }
 

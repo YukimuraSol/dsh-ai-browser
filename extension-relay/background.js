@@ -64,9 +64,13 @@ function genInstanceId() {
   return `chrome-${hex}`
 }
 
+function isRestrictedPageUrl(url) {
+  const u = String(url || '')
+  return /^https?:\/\/ntp\.msn\.(cn|com)\/edge\/ntp/i.test(u)
+}
+
 function isRelayableUrl(url) {
   const u = String(url || '')
-  if (/^https?:\/\/ntp\.msn\.(cn|com)\/edge\/ntp/i.test(u)) return false
   return u.startsWith('http://') || u.startsWith('https://') || u.startsWith('file://')
 }
 
@@ -267,7 +271,7 @@ async function collectTabsSnapshot() {
       if (!t || typeof t.id !== 'number') continue
       if (!isRelayableUrl(t.url)) continue
       // VISIBLE does NOT require window.focused (supports side-by-side / dual monitor!)
-      const visibility = isMinimized ? 'MINIMIZED' : (t.active ? 'VISIBLE' : 'BG_TAB')
+      const visibility = isMinimized ? 'MINIMIZED' : (isRestrictedPageUrl(t.url) ? 'RESTRICTED' : (t.active ? 'VISIBLE' : 'BG_TAB'))
       out.push({
         tabId: t.id,
         windowId: win.id,

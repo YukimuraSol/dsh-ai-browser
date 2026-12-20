@@ -58,7 +58,7 @@ function winKey(chromeId, windowId) { return `${chromeId}:${windowId}` }
 
 function normalizeVisibility(v) {
   const s = String(v || '').toUpperCase()
-  return (s === 'VISIBLE' || s === 'BG_TAB' || s === 'MINIMIZED' || s === 'CLOSED') ? s : 'BG_TAB'
+  return (s === 'VISIBLE' || s === 'BG_TAB' || s === 'MINIMIZED' || s === 'RESTRICTED' || s === 'CLOSED') ? s : 'BG_TAB'
 }
 
 export class RelayDaemonCore {
