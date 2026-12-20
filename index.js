@@ -92,11 +92,23 @@ function controlLostText(info) {
     : `[AI 浏览器状态通知] 你上一轮接管的标签页${who}已由用户在空闲期间收回控制权，当前处于用户自由操作状态。如需继续操作该页面，请先确认用户意图，再通过 browser_control(action="tab_takeover") 重新接管并重新获取页面快照。`
 }
 
-function writeJson(res, status, data) {
+function corsHeaders(req) {
+  const origin = String((req && req.headers && req.headers.origin) || '')
+  if (!origin || !isLocalOrigin(req)) return {}
+  return {
+    'access-control-allow-origin': origin,
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'x-dsh-ai-browser-reveal, content-type',
+    'vary': 'Origin'
+  }
+}
+
+function writeJson(res, status, data, req) {
   const body = JSON.stringify(data)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store'
+    'cache-control': 'no-store',
+    ...(req ? corsHeaders(req) : {})
   })
   res.end(body)
 }
@@ -266,13 +278,10 @@ export function apply(ctx, config = {}) {
         const u = new URL(req.url || '/', 'http://127.0.0.1')
         sid = u.searchParams.get('sessionId') || '__default__'
       } catch {}
-      const origin = String((req && req.headers && req.headers.origin) || '')
       const headers = {
         'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store'
-      }
-      if (/^(chrome|edge|moz)-extension:\/\//i.test(origin)) {
-        headers['access-control-allow-origin'] = origin
+        'cache-control': 'no-store',
+        ...corsHeaders(req)
       }
       res.writeHead(200, headers)
       res.end(JSON.stringify({ ok: true, service: name, ...manager.getState(sid), captureBridge: captureBridge.getStatus() }))
@@ -289,6 +298,11 @@ export function apply(ctx, config = {}) {
         writeJson(res, 403, { ok: false, error: 'forbidden' })
         return
       }
+      if (String(req.method || '').toUpperCase() === 'OPTIONS') {
+        res.writeHead(204, { ...corsHeaders(req) })
+        res.end()
+        return
+      }
       const exists = existsSync(EXTENSION_DIR)
       const externalBrowsers = relayHub.listExternalBrowsers()
       const totalTabs = externalBrowsers.reduce((acc, b) => acc + (Array.isArray(b.tabs) ? b.tabs.length : 0), 0)
@@ -300,7 +314,7 @@ export function apply(ctx, config = {}) {
         connectedCount: externalBrowsers.length,
         tabCount: totalTabs,
         externalBrowsers
-      })
+      }, req)
     }
   }), 'dsh-ai-browser: extension info route')
 
@@ -314,23 +328,29 @@ export function apply(ctx, config = {}) {
         writeJson(res, 403, { ok: false, error: 'forbidden' })
         return
       }
-      if (String(req.method || '').toUpperCase() !== 'POST') {
-        writeJson(res, 405, { ok: false, error: 'method_not_allowed' })
+      const method = String(req.method || '').toUpperCase()
+      if (method === 'OPTIONS') {
+        res.writeHead(204, { ...corsHeaders(req) })
+        res.end()
+        return
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method_not_allowed' }, req)
         return
       }
       if (String((req.headers && req.headers['x-dsh-ai-browser-reveal']) || '') !== '1') {
-        writeJson(res, 403, { ok: false, error: 'missing_reveal_header' })
+        writeJson(res, 403, { ok: false, error: 'missing_reveal_header' }, req)
         return
       }
       if (!existsSync(EXTENSION_DIR)) {
-        writeJson(res, 404, { ok: false, error: 'extension_dir_missing', dir: EXTENSION_DIR })
+        writeJson(res, 404, { ok: false, error: 'extension_dir_missing', dir: EXTENSION_DIR }, req)
         return
       }
       try {
         revealDirectory(EXTENSION_DIR)
-        writeJson(res, 200, { ok: true, dir: EXTENSION_DIR })
+        writeJson(res, 200, { ok: true, dir: EXTENSION_DIR }, req)
       } catch (e) {
-        writeJson(res, 500, { ok: false, error: String((e && e.message) || e) })
+        writeJson(res, 500, { ok: false, error: String((e && e.message) || e) }, req)
       }
     }
   }), 'dsh-ai-browser: extension reveal route')
