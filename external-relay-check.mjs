@@ -791,6 +791,58 @@ async function run() {
     console.log('[PASS] 11. UiBlockCaptureBridge external-tab capture, screenshot merge & dsh-capture-fetch bridge verified')
   }
 
+  // 12. target="builtin" while controlling an external tab must switch cleanly without touching the external tab,
+  //     and background.js must restart screencast on chrome.tabs.onAttached.
+  {
+    const dir = dirname(fileURLToPath(import.meta.url))
+    const bgSrc = readFileSync(join(dir, 'extension-relay', 'background.js'), 'utf8')
+    assert.ok(bgSrc.includes('function scheduleAttachScreencastRestart(tabId)'), 'background.js must define scheduleAttachScreencastRestart')
+    assert.ok(bgSrc.includes('scheduleAttachScreencastRestart(tabId)'), 'onAttached must schedule screencast restart')
+
+    const swSid = 'sess-switch-builtin'
+    const extId = makeExternalPageId('chrome-switch', 777)
+    const extSw = new MockExtensionClient(relayHub, 'chrome-switch')
+    await extSw.connect([
+      { tabId: 777, windowId: 1, url: 'https://www.iana.org/help/example-domains', title: 'Example Domains', visibility: 'VISIBLE', width: 1200, height: 800 }
+    ])
+    await waitFor(() => !!relayHub.getTab(extId))
+
+    const swSession = manager._getSession(swSid)
+    const extTs = manager._newTabState(swSession, extId, { source: 'external' })
+    extTs.sidebarOpen = true
+    manager._acquireExternalLock(extId, swSid)
+    swSession.aiControlledPageId = extId
+
+    // Stub ensureStarted so the test runs offline without launching Chromium
+    const origEnsureStarted = manager.ensureStarted.bind(manager)
+    let ensureCalledPageId = null
+    let lastUrl = 'about:blank'
+    manager.ensureStarted = async (_sid, o = {}) => {
+      ensureCalledPageId = o.pageId
+      return {
+        goto: async (u) => { lastUrl = u; return { status: () => 200 } },
+        url: () => lastUrl,
+        title: async () => 'Builtin Example',
+        close: async () => {}
+      }
+    }
+    try {
+      const res = await manager.open(swSid, 'https://example.com', { target: 'builtin' })
+      assert.equal(res.source, 'builtin', 'target=builtin must return source="builtin"')
+      assert.ok(res.pageId && !res.pageId.startsWith('ext:'), `target=builtin must allocate builtin pageId, got ${res.pageId}`)
+      assert.equal(ensureCalledPageId, res.pageId, 'ensureStarted must receive builtin pageId, not ext:...')
+      assert.equal(swSession.aiControlledPageId, res.pageId, 'session aiControlledPageId must switch to builtin page')
+      assert.equal(manager.externalLocks.has(extId), false, 'old external lock must be released on switch to builtin')
+      assert.ok(relayHub.getTab(extId), 'external tab in real browser must remain intact')
+      const extTabAfter = manager._getTabState(swSession, extId)
+      assert.equal(extTabAfter.source, 'external', 'external tab state must remain source=external')
+    } finally {
+      manager.ensureStarted = origEnsureStarted
+      await extSw.close()
+    }
+    console.log('[PASS] 12. target="builtin" switch from external tab + onAttached screencast restart verified')
+  }
+
   // Cleanup
   await ext2.close()
   relayHub.dispose()

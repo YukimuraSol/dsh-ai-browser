@@ -177,12 +177,16 @@ export class RelayDaemonCore {
     }
     const chromeId = String(msg.chromeId || '')
     if (msg.type === 'rpc') {
-      // Cross-instance single-write lock: only the effective owner may drive a tab.
-      const tabId = Number(msg.params && msg.params.tabId)
-      const owner = this.ownerOfTab(chromeId, tabId)
-      if (owner !== conn.dshInstanceId) {
-        this._send(conn, { type: 'rpc_result', chromeId, id: msg.id, ok: false, errorCode: 'EXTERNAL_TAB_LOCKED', error: `Tab ${chromeId}:${tabId} is owned by ${owner || 'no online DSH instance'}` })
-        return
+      const isInstanceRpc = msg.method === 'create_tab'
+      const rawTabId = msg.params && msg.params.tabId
+      const tabId = (rawTabId === undefined || rawTabId === null || rawTabId === '') ? null : Number(rawTabId)
+      if (!isInstanceRpc) {
+        // Cross-instance single-write lock: only the effective owner may drive a tab.
+        const owner = this.ownerOfTab(chromeId, tabId)
+        if (owner !== conn.dshInstanceId) {
+          this._send(conn, { type: 'rpc_result', chromeId, id: msg.id, ok: false, errorCode: 'EXTERNAL_TAB_LOCKED', error: `Tab ${chromeId}:${tabId} is owned by ${owner || 'no online DSH instance'}` })
+          return
+        }
       }
       const chromeConn = this.chrome.get(chromeId)
       if (!chromeConn || chromeConn.ws.readyState !== 1) {
@@ -196,7 +200,7 @@ export class RelayDaemonCore {
         this._send(conn, { type: 'rpc_result', chromeId, id: msg.id, ok: false, errorCode: 'RPC_TIMEOUT', error: `RPC ${msg.method} timed out` })
       }, effectiveTimeoutMs)
       if (timer && typeof timer.unref === 'function') timer.unref()
-      this.rpcRoutes.set(globalId, { dshId: conn.dshInstanceId, originalId: msg.id, chromeId, tabId, timer })
+      this.rpcRoutes.set(globalId, { dshId: conn.dshInstanceId, originalId: msg.id, chromeId, tabId, method: msg.method, timer })
       this._send(chromeConn, { type: 'rpc', id: globalId, method: msg.method, params: msg.params || {} })
       return
     }
@@ -321,6 +325,18 @@ export class RelayDaemonCore {
       if (!route) return
       this.rpcRoutes.delete(String(msg.id))
       clearTimeout(route.timer)
+      if (route.method === 'create_tab' && msg.ok && msg.result && msg.result.tabId !== undefined) {
+        const createdWinId = msg.result.windowId
+        if (createdWinId !== undefined && createdWinId !== null) {
+          const wk = winKey(route.chromeId, createdWinId)
+          if (!this.windowOwner.has(wk)) {
+            this.windowOwner.set(wk, route.dshId)
+          }
+        }
+        this._ingestTabs(conn, [msg.result])
+        this._openChannelsForChrome(conn)
+        this._recomputeChromeOwnership(conn)
+      }
       const d = this.dsh.get(route.dshId)
       if (d) this._send(d, { type: 'rpc_result', chromeId: route.chromeId, id: route.originalId, ok: msg.ok, result: msg.result, error: msg.error, errorCode: msg.errorCode })
       return
@@ -352,6 +368,10 @@ export class RelayDaemonCore {
     for (const tab of conn.tabs.values()) {
       const o = this.ownerOfWindow(conn.instanceId, tab.windowId)
       if (o) owners.add(o)
+    }
+    if (owners.size === 0) {
+      const def = this.defaultDshId()
+      if (def) owners.add(def)
     }
     for (const dshId of owners) {
       if (!this.dsh.has(dshId)) continue

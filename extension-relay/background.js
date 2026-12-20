@@ -64,6 +64,18 @@ function genInstanceId() {
   return `chrome-${hex}`
 }
 
+function detectBrowserName() {
+  const ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '')
+  if (/Quark\//i.test(ua)) return 'Quark'
+  if (/Edg\//i.test(ua)) return 'Edge'
+  if (/Brave/i.test(ua)) return 'Brave'
+  if (/OPR\//i.test(ua)) return 'Opera'
+  if (/Vivaldi/i.test(ua)) return 'Vivaldi'
+  if (/Arc\//i.test(ua)) return 'Arc'
+  if (/Chrome\//i.test(ua)) return 'Chrome'
+  return 'Chrome'
+}
+
 function isRestrictedPageUrl(url) {
   const u = String(url || '')
   return /^https?:\/\/ntp\.msn\.(cn|com)\/edge\/ntp/i.test(u)
@@ -656,6 +668,33 @@ function emitAiCursor(tabId, payload) {
 }
 
 async function execRpcCommand(tabId, method, params = {}) {
+  if (method === 'create_tab') {
+    const rawUrl = String(params.url || '').trim()
+    if (!rawUrl) throw new Error('url is required')
+    const fullUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl) ? rawUrl : `https://${rawUrl}`
+    const created = await chrome.tabs.create({ url: fullUrl, active: params.active !== false })
+    if (!created || typeof created.id !== 'number') {
+      throw new Error('Failed to create browser tab')
+    }
+    await refreshTabsAndDiff({ fullSync: false }).catch(() => {})
+    const win = typeof created.windowId === 'number'
+      ? await chrome.windows.get(created.windowId).catch(() => null)
+      : null
+    const isMin = !!(win && win.state === 'minimized')
+    const resolvedUrl = String(created.pendingUrl || created.url || fullUrl)
+    const visibility = isMin
+      ? 'MINIMIZED'
+      : (isRestrictedPageUrl(resolvedUrl) ? 'RESTRICTED' : (created.active ? 'VISIBLE' : 'BG_TAB'))
+    return {
+      ok: true,
+      tabId: created.id,
+      windowId: created.windowId,
+      url: resolvedUrl,
+      title: String(created.title || ''),
+      visibility
+    }
+  }
+
   if (method === 'activate_tab') {
     const tab = await chrome.tabs.get(tabId).catch(() => null)
     if (!tab) return { ok: false, errorCode: 'TAB_CLOSED', message: '标签页不存在或已关闭' }
@@ -1529,7 +1568,7 @@ async function connectToDsh() {
       sendWs({
         type: 'hello',
         instanceId,
-        browserName: 'Chrome',
+        browserName: detectBrowserName(),
         version: chrome.runtime.getManifest().version,
         tabs
       })
@@ -1580,7 +1619,8 @@ async function connectToDsh() {
 
       if (msg.type === 'rpc' && (msg.id || msg.rpcId)) {
         const rpcId = String(msg.id || msg.rpcId)
-        const tabId = Number(msg.tabId !== undefined ? msg.tabId : (msg.params && msg.params.tabId))
+        const rawTabId = msg.tabId !== undefined ? msg.tabId : (msg.params && msg.params.tabId)
+        const tabId = (rawTabId === undefined || rawTabId === null || rawTabId === '') ? null : Number(rawTabId)
         try {
           const result = await execRpcCommand(tabId, msg.method, msg.params || {})
           sendWs({ type: 'rpc_result', instanceId, id: rpcId, ok: true, result })
@@ -1639,13 +1679,42 @@ chrome.tabs.onUpdated.addListener((_id, changeInfo) => {
     scheduleTabRefresh()
   }
 })
+const attachRestartTimers = new Map() // tabId -> timerId
+
+function scheduleAttachScreencastRestart(tabId) {
+  if (!enabled || !wsConnected || !watchedTabs.has(tabId)) return
+  const prev = attachRestartTimers.get(tabId)
+  if (prev) clearTimeout(prev)
+  const timer = setTimeout(() => {
+    attachRestartTimers.delete(tabId)
+    if (!enabled || !wsConnected || !watchedTabs.has(tabId)) return
+    ;(async () => {
+      await refreshTabsAndDiff({ fullSync: false }).catch(() => {})
+      if (!enabled || !wsConnected || !watchedTabs.has(tabId)) return
+      await stopScreencastIfRunning(tabId).catch(() => {})
+      if (!enabled || !wsConnected || !watchedTabs.has(tabId)) return
+      await reconcileTabWatch(tabId)
+    })().catch(() => {})
+  }, 150)
+  attachRestartTimers.set(tabId, timer)
+}
+
 chrome.tabs.onCreated.addListener(() => scheduleTabRefresh())
-chrome.tabs.onRemoved.addListener(() => scheduleTabRefresh())
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const t = attachRestartTimers.get(tabId)
+  if (t) {
+    clearTimeout(t)
+    attachRestartTimers.delete(tabId)
+  }
+  lastDetachedWindow.delete(tabId)
+  scheduleTabRefresh()
+})
 chrome.tabs.onAttached.addListener((tabId, info) => {
   const oldWin = lastDetachedWindow.get(tabId)
   if (oldWin !== undefined && info && info.newWindowId !== undefined) inheritWindowOwner(oldWin, info.newWindowId)
   lastDetachedWindow.delete(tabId)
   scheduleTabRefresh()
+  scheduleAttachScreencastRestart(tabId)
 })
 chrome.tabs.onDetached.addListener((tabId, info) => {
   if (info && info.oldWindowId !== undefined) lastDetachedWindow.set(tabId, info.oldWindowId)

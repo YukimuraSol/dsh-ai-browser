@@ -521,6 +521,18 @@ export class BrowserManager {
         try { client.send(ev) } catch {}
       }
       this._pendingControlEvents.clear()
+      return
+    }
+    // Replay active AI-controlled or sidebar-open sessions so a remote/refreshed
+    // client automatically restores the live browser tab view.
+    for (const [sid, s] of this.sessions.entries()) {
+      if (!sid || sid === '__default__') continue
+      const pageId = s.aiControlledPageId || null
+      if (!pageId) continue
+      const ts = this._getTabState(s, pageId)
+      if (!ts || !ts.sidebarOpen) continue
+      try { client.send({ type: 'auto-open', sessionId: sid, pageId: ts.pageId }) } catch {}
+      try { client.send({ type: 'focus-tab', sessionId: sid, pageId: ts.pageId }) } catch {}
     }
   }
 
@@ -1935,14 +1947,76 @@ export class BrowserManager {
     return this._withAiLock(sessionId, `open ${url}`, (s) => this._openInner(s, sessionId, url, opts))
   }
 
+  _resolveExternalBrowser(browserQuery) {
+    if (!this.relayHub) return { match: null, available: [] }
+    const available = this.relayHub.listExternalBrowsers()
+    const q = String(browserQuery || '').trim().toLowerCase()
+    if (!available.length) return { match: null, available }
+    if (!q) return { match: available[0], available }
+    const exactId = available.find((b) => String(b.instanceId || '').toLowerCase() === q)
+    if (exactId) return { match: exactId, available }
+    const nameMatch = available.find((b) =>
+      String(b.browserName || '').toLowerCase().includes(q)
+      || String(b.instanceId || '').toLowerCase().includes(q)
+    )
+    return { match: nameMatch || null, available }
+  }
+
   async _openInner(s, sessionId, url, opts = {}) {
+      const target = String(opts.target || 'auto').toLowerCase()
+      const browserQuery = String(opts.browser || '').trim()
       const explicitExtTs = opts.pageId ? this._getTabState(s, opts.pageId) : null
       const controlledTs = this._getAiControlledTabState(s)
-      const targetExtTs = (explicitExtTs && explicitExtTs.source === 'external')
-        ? explicitExtTs
-        : (!opts.pageId && controlledTs && controlledTs.source === 'external' ? controlledTs : null)
-      if (targetExtTs) {
-        return this._externalNavigate(s, targetExtTs, url, { fromUi: !!opts.fromUi })
+
+      if (target === 'external') {
+        if (explicitExtTs && explicitExtTs.source === 'external') {
+          return this._externalNavigate(s, explicitExtTs, url, { fromUi: !!opts.fromUi })
+        }
+        const { match, available } = this._resolveExternalBrowser(browserQuery)
+        if (!match) {
+          return {
+            ok: false,
+            errorCode: 'NO_EXTERNAL_BROWSER',
+            message: browserQuery
+              ? `未找到匹配 "${browserQuery}" 的已连接真实浏览器。当前已连接：${available.map((b) => `${b.browserName}(${b.instanceId})`).join(', ') || '无'}`
+              : '当前没有已连接的真实浏览器扩展，请先在浏览器中开启 DSH AI Browser Relay。',
+            externalBrowsers: available
+          }
+        }
+        if (controlledTs && controlledTs.source === 'external' && controlledTs.extInstanceId === match.instanceId) {
+          return this._externalNavigate(s, controlledTs, url, { fromUi: !!opts.fromUi })
+        }
+        if (!this.relayHub || typeof this.relayHub.createExternalTab !== 'function') {
+          return { ok: false, errorCode: 'NO_RELAY_HUB', message: 'External relay hub unavailable' }
+        }
+        const created = await this.relayHub.createExternalTab(match.instanceId, url, { active: true })
+        let ts = this._getTabState(s, created.pageId)
+        if (!ts) ts = this._newTabState(s, created.pageId, { source: 'external' })
+        ts.sidebarOpen = true
+        ts.savedUrl = created.url || url
+        ts.lastTitle = created.title || ''
+        if (!opts.fromUi) {
+          if (s.aiControlledPageId && s.aiControlledPageId !== ts.pageId && isExternalPageId(s.aiControlledPageId)) {
+            this._releaseExternalLock(s.aiControlledPageId, s.id)
+          }
+          this._acquireExternalLock(ts.pageId, s.id)
+          s.aiControlledPageId = ts.pageId
+        }
+        this._refreshExternalTabState(ts)
+        this.notifyAutoOpen(s.id, ts.pageId)
+        this.notifyFocusTab(s.id, ts.pageId)
+        this._syncExternalWatch(ts)
+        this.broadcastSessionStates(s.id)
+        return { ok: true, created: true, browser: match.browserName, ...this.getState(s.id, ts.pageId) }
+      }
+
+      if (target !== 'builtin') {
+        const targetExtTs = (explicitExtTs && explicitExtTs.source === 'external')
+          ? explicitExtTs
+          : (!opts.pageId && controlledTs && controlledTs.source === 'external' ? controlledTs : null)
+        if (targetExtTs) {
+          return this._externalNavigate(s, targetExtTs, url, { fromUi: !!opts.fromUi })
+        }
       }
       if (opts.viewport) {
         if (typeof opts.viewport === 'string') {
@@ -1951,10 +2025,21 @@ export class BrowserManager {
           await this.setViewportMode('custom', opts.viewport)
         }
       }
-      const existingTs = (opts.pageId ? this._getTabState(s, opts.pageId) : null)
-        || this._getAiControlledTabState(s)
-        || this._newTabState(s, opts.pageId)
+      const explicitBuiltinTs = (opts.pageId && !isExternalPageId(opts.pageId))
+        ? (() => {
+            const candidate = this._getTabState(s, opts.pageId)
+            return (candidate && candidate.source !== 'external') ? candidate : null
+          })()
+        : null
+      const controlledBuiltinTs = (controlledTs && controlledTs.source !== 'external') ? controlledTs : null
+      const existingTs = explicitBuiltinTs
+        || controlledBuiltinTs
+        || this._newTabState(s, (opts.pageId && !isExternalPageId(opts.pageId)) ? opts.pageId : undefined)
+      const prevControlledId = s.aiControlledPageId
       if (!opts.fromUi) {
+        if (prevControlledId && prevControlledId !== existingTs.pageId && isExternalPageId(prevControlledId)) {
+          this._releaseExternalLock(prevControlledId, s.id)
+        }
         // AI 开页：自动接管这一页（此前接管着的旧页自动退回自由页）。
         s.aiControlledPageId = existingTs.pageId
         existingTs.sidebarOpen = true
@@ -1967,6 +2052,10 @@ export class BrowserManager {
       const ts = existingTs
       if (!opts.fromUi && ts) {
         this.notifyAutoOpen(sessionId, ts.pageId)
+        if (prevControlledId !== ts.pageId) {
+          this.notifyFocusTab(sessionId, ts.pageId)
+          this.broadcastSessionStates(s.id)
+        }
       }
       let targetUrl = String(url || '').trim()
       if (!targetUrl) throw new Error('url is required')
@@ -2039,6 +2128,7 @@ export class BrowserManager {
         title: await activePage.title().catch(() => ''),
         status: resp ? resp.status() : null,
         pageId: ts ? ts.pageId : null,
+        source: 'builtin',
         viewport: { ...this.viewport, mode: this.viewportMode }
       }
       if (downloadStarted) {

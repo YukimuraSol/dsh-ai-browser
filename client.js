@@ -1824,9 +1824,15 @@ window.__ModuleLoader__.load({
     function ExternalBrowserPickerView(props) {
       var visible = props.visible !== false;
       var openedSet = props.openedPageIds || {};
-      var infoState = useState({ loading: true, error: '', dir: '', exists: false, version: '', connectedCount: 0, tabs: [] });
+      var infoState = useState({ loading: true, error: '', dir: '', exists: false, version: '', connectedCount: 0, externalBrowsers: [], tabs: [] });
       var info = infoState[0];
       var setInfo = infoState[1];
+      var newUrlState = useState('');
+      var newUrl = newUrlState[0];
+      var setNewUrl = newUrlState[1];
+      var creatingState = useState(false);
+      var creating = creatingState[0];
+      var setCreating = creatingState[1];
       var copiedState = useState(false);
       var copied = copiedState[0];
       var setCopied = copiedState[1];
@@ -1849,6 +1855,7 @@ window.__ModuleLoader__.load({
               exists: !!(data && data.exists),
               version: String((data && data.version) || ''),
               connectedCount: Number((data && data.connectedCount) || 0),
+              externalBrowsers: Array.isArray(data && data.externalBrowsers) ? data.externalBrowsers : [],
               tabs: flattenExternalTabs(data && data.externalBrowsers)
             });
           })
@@ -2005,8 +2012,107 @@ window.__ModuleLoader__.load({
           ) : null,
 
           connected && info.tabs.length === 0 ? h('div', {
-            style: { margin: 'auto', textAlign: 'center', fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #94a3b8)' }
-          }, '扩展已连接，但当前 Chrome 中没有可中继的网页标签页（http/https/file）。请先在 Chrome 打开一个网页后点击刷新。') : null,
+            style: {
+              margin: 'auto',
+              maxWidth: '400px',
+              width: '100%',
+              padding: '18px',
+              borderRadius: '10px',
+              border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.12))',
+              background: 'var(--dsw-alias-bg-layer-1, rgba(255,255,255,.03))',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px'
+            }
+          },
+            h('div', { style: { fontSize: '14px', fontWeight: 600 } },
+              '已连接：' + ((info.externalBrowsers && info.externalBrowsers.length)
+                ? info.externalBrowsers.map(function (b) { return b.browserName || b.instanceId || 'Browser'; }).join('、')
+                : '真实浏览器')
+            ),
+            h('div', { style: { fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary, #94a3b8)' } },
+              '当前暂无普通网页标签页（内置新标签页无法调试附着）。可以直接输入网址在该浏览器新开标签页：'
+            ),
+            h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+              h('input', {
+                value: newUrl,
+                placeholder: '输入网址，例如 https://example.com',
+                onChange: function (e) { setNewUrl(e.target.value); },
+                onKeyDown: function (e) {
+                  if (e.key === 'Enter' && newUrl.trim() && !creating) {
+                    e.preventDefault();
+                    var inst = (info.externalBrowsers && info.externalBrowsers[0] && info.externalBrowsers[0].instanceId) || '';
+                    setCreating(true);
+                    setNote('');
+                    window.fetch(buildHttpUrl('/ai-browser/extension/create-tab'), {
+                      method: 'POST',
+                      credentials: 'same-origin',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ instanceId: inst, url: newUrl.trim(), active: true })
+                    })
+                      .then(function (r) { return r.json(); })
+                      .then(function (body) {
+                        setCreating(false);
+                        if (body && body.ok && body.pageId) {
+                          setNewUrl('');
+                          if (typeof props.onSelectTab === 'function') props.onSelectTab(body.pageId);
+                        } else {
+                          setNote('打开失败：' + String((body && body.error) || '未知错误'));
+                        }
+                      })
+                      .catch(function (err) {
+                        setCreating(false);
+                        setNote('打开失败：' + String((err && err.message) || err));
+                      });
+                  }
+                },
+                style: {
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                  height: '30px',
+                  padding: '0 8px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.14))',
+                  background: 'var(--dsw-alias-bg-layer-0, rgba(0,0,0,.15))',
+                  color: 'inherit',
+                  fontSize: '12px'
+                }
+              }),
+              h('button', {
+                type: 'button',
+                className: 'dsh-ab-btn dsh-ab-fcbar-primary',
+                disabled: creating || !newUrl.trim(),
+                onClick: function () {
+                  var u = newUrl.trim();
+                  if (!u || creating) return;
+                  var inst = (info.externalBrowsers && info.externalBrowsers[0] && info.externalBrowsers[0].instanceId) || '';
+                  setCreating(true);
+                  setNote('');
+                  window.fetch(buildHttpUrl('/ai-browser/extension/create-tab'), {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ instanceId: inst, url: u, active: true })
+                  })
+                    .then(function (r) { return r.json(); })
+                    .then(function (body) {
+                      setCreating(false);
+                      if (body && body.ok && body.pageId) {
+                        setNewUrl('');
+                        if (typeof props.onSelectTab === 'function') props.onSelectTab(body.pageId);
+                      } else {
+                        setNote('打开失败：' + String((body && body.error) || '未知错误'));
+                      }
+                    })
+                    .catch(function (err) {
+                      setCreating(false);
+                      setNote('打开失败：' + String((err && err.message) || err));
+                    });
+                }
+              }, creating ? '打开中…' : '打开')
+            ),
+            note ? h('div', { style: { fontSize: '11px', color: '#ef4444' } }, note) : null
+          ) : null,
 
           connected && info.tabs.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
             h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary, #94a3b8)', marginBottom: '2px' } },

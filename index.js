@@ -26,6 +26,7 @@ const WS_PATH = '/ai-browser/ws'
 const HEALTH_PATH = '/ai-browser/health'
 const EXT_INFO_PATH = '/ai-browser/extension/info'
 const EXT_REVEAL_PATH = '/ai-browser/extension/reveal'
+const EXT_CREATE_TAB_PATH = '/ai-browser/extension/create-tab'
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
 const EXTENSION_DIR = join(PACKAGE_DIR, 'extension-relay')
 
@@ -370,6 +371,58 @@ export function apply(ctx, config = {}) {
     }
   }), 'dsh-ai-browser: extension reveal route')
 
+  // Create a new tab in a connected external browser (used by 0-tab sidebar UI)
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: EXT_CREATE_TAB_PATH,
+    auth: 'anonymous',
+    handler: (req, res) => {
+      if (!isLocalOrigin(req)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden' })
+        return
+      }
+      const method = String(req.method || '').toUpperCase()
+      if (method === 'OPTIONS') {
+        res.writeHead(204, { ...corsHeaders(req) })
+        res.end()
+        return
+      }
+      if (method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method_not_allowed' }, req)
+        return
+      }
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += String(chunk || '')
+        if (raw.length > 65536) raw = raw.slice(0, 65536)
+      })
+      req.on('end', async () => {
+        let body = {}
+        try { body = raw ? JSON.parse(raw) : {} } catch {}
+        const url = String(body.url || '').trim()
+        const requestedInst = String(body.instanceId || '').trim()
+        if (!url) {
+          writeJson(res, 400, { ok: false, error: 'url is required' }, req)
+          return
+        }
+        const available = relayHub.listExternalBrowsers()
+        const target = requestedInst
+          ? available.find((b) => b.instanceId === requestedInst || String(b.browserName || '').toLowerCase().includes(requestedInst.toLowerCase()))
+          : available[0]
+        if (!target) {
+          writeJson(res, 404, { ok: false, error: 'No connected external browser', externalBrowsers: available }, req)
+          return
+        }
+        try {
+          const created = await relayHub.createExternalTab(target.instanceId, url, { active: body.active !== false })
+          writeJson(res, 200, { ok: true, browserName: target.browserName, ...created }, req)
+        } catch (err) {
+          writeJson(res, 500, { ok: false, error: String((err && err.message) || err) }, req)
+        }
+      })
+    }
+  }), 'dsh-ai-browser: extension create-tab route')
+
   // Live screencast + input + control WebSocket upgrade
   const wss = new WebSocketServer({ noServer: true })
   ctx.effect(() => () => {
@@ -570,7 +623,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_status',
-    description: 'Check DSH AI browser state for this session: returns sidebar status (including unavailable placeholder state when viewing an external tab in BG_TAB/MINIMIZED/disconnected/closed), externalBrowsers (connected real Chrome extension relays and their tabs with visibility), merged tabs (builtin + external ext:<instanceId>:<tabId>), and aiControlledPageId (null = every tab is a free page). Does not launch the built-in browser if closed.',
+    description: 'Check DSH AI browser state for this session: returns sidebar status (including unavailable placeholder state when viewing an external tab in BG_TAB/MINIMIZED/RESTRICTED/disconnected/closed), externalBrowsers (each with instanceId, browserName, tabCount, and tabs with visibility), merged tabs (builtin + external ext:<instanceId>:<tabId>), and aiControlledPageId (null = every tab is a free page). Does not launch the built-in browser if closed.',
     timeoutMs: 10000,
     parameters: {},
     output: jsonOutput,
@@ -605,10 +658,12 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_open',
-    description: 'Open or navigate this session\'s AI-controlled tab in the built-in DSH AI browser to a URL (automatically opens the AI browser sidebar for this session). The page it opens or navigates becomes the session\'s AI-controlled tab (if another tab was AI-controlled, it returns to being a free page); when no tab is AI-controlled, a new tab is opened and taken over — a tab the user opened is never hijacked. Default viewport is "follow" — omit viewport unless you specifically need "desktop" (1440x900) or "mobile" (390x844).',
+    description: 'Open or navigate this session\'s AI-controlled tab to a URL (automatically opens the browser sidebar for this session). Use target="builtin" to force the built-in Playwright browser, target="external" to open/create a tab in a connected real browser (optionally specify browser name/instanceId such as "quark", "edge", or "chrome"), or omit target ("auto") to keep existing behavior (reuse active external tab if controlled, otherwise use built-in). Default viewport is "follow".',
     timeoutMs: 30000,
     parameters: {
       url: { type: 'string', required: true, description: 'Target URL to open.' },
+      target: { type: 'string', description: 'Optional target browser mode: "auto" (default), "builtin", or "external".' },
+      browser: { type: 'string', description: 'Optional real browser selector (instanceId or name keyword like "quark", "edge", "chrome") used when target="external".' },
       viewport: { type: 'string', description: 'Optional viewport preset: "desktop" (1440x900), "mobile" (390x844), or "follow".' },
       width: { type: 'number', description: 'Optional custom viewport width (used together with height).' },
       height: { type: 'number', description: 'Optional custom viewport height (used together with width).' }
@@ -618,7 +673,11 @@ export function apply(ctx, config = {}) {
       const vp = (args.width && args.height)
         ? { width: args.width, height: args.height }
         : args.viewport
-      return cleanJson(await manager.open(sessionIdOf(exec && exec.agent), args.url, { viewport: vp }))
+      return cleanJson(await manager.open(sessionIdOf(exec && exec.agent), args.url, {
+        viewport: vp,
+        target: args.target,
+        browser: args.browser
+      }))
     }
   }))
 

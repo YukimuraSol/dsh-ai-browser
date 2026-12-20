@@ -501,6 +501,60 @@ export class ExternalRelayHub {
     })
   }
 
+  async createExternalTab(instanceId, url, { active = true, timeoutMs = null } = {}) {
+    const instId = String(instanceId || '').trim()
+    const conn = this.instances.get(instId)
+    if (!conn || !conn.ws || conn.ws.readyState !== 1) {
+      const err = new Error(`External browser "${instId}" is not connected`)
+      err.code = 'EXTENSION_DISCONNECTED'
+      throw err
+    }
+    const id = `rpc_${this._nextRpcSeq++}`
+    const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : this.rpcTimeoutMs
+    const res = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id)
+        const err = new Error(`External browser RPC "create_tab" timed out after ${ms}ms`)
+        err.code = 'RPC_TIMEOUT'
+        reject(err)
+      }, ms)
+      this.pendingRpcs.set(id, { resolve, reject, timer, instanceId: instId })
+      const sent = this._send(conn, {
+        type: 'rpc',
+        id,
+        method: 'create_tab',
+        params: { url: String(url || ''), active: active !== false }
+      })
+      if (!sent) {
+        clearTimeout(timer)
+        this.pendingRpcs.delete(id)
+        const err = new Error('Failed to send RPC to external browser extension')
+        err.code = 'EXTENSION_DISCONNECTED'
+        reject(err)
+      }
+    })
+    const tabId = Number(res && res.tabId)
+    if (!Number.isInteger(tabId)) {
+      throw new Error('create_tab did not return a valid tabId')
+    }
+    const pageId = makeExternalPageId(instId, tabId)
+    const tab = {
+      pageId,
+      tabId,
+      windowId: res.windowId,
+      instanceId: instId,
+      url: String((res && res.url) || url || ''),
+      title: String((res && res.title) || ''),
+      visibility: normalizeVisibility(res && res.visibility ? res.visibility : 'VISIBLE'),
+      width: 1280,
+      height: 800,
+      attached: false,
+      muted: undefined
+    }
+    conn.tabs.set(tabId, tab)
+    return { ok: true, ...tab }
+  }
+
   rpc(pageId, method, params = {}, timeoutMs = null) {
     const parsed = parseExternalPageId(pageId)
     if (!parsed) {
