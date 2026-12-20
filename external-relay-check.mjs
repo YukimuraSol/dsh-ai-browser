@@ -14,9 +14,13 @@
  */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
 import { isLocalOrigin } from './origin-policy.js'
 import { ExternalRelayHub, makeExternalPageId } from './external-relay-hub.js'
 import { BrowserManager } from './browser-manager.js'
+import { UiBlockCaptureBridge } from './ui-block-capture-bridge.js'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -94,12 +98,24 @@ class MockExtensionClient {
             result: { url: 'https://example.com/app', title: 'Mock App', elements: [{ tag: 'button', text: 'OK', selector: '#ok' }] }
           })
         } else if (msg.method === 'act') {
+          if (this.emitRealtimeCursorOnAct) {
+            this.send({
+              type: 'ai-cursor',
+              instanceId: this.instanceId,
+              tabId: msg.tabId || (msg.params && msg.params.tabId) || 101,
+              x: 333,
+              y: 222,
+              action: 'click',
+              label: 'browser_act · 点击 实时',
+              ripple: true
+            })
+          }
           this.send({
             type: 'rpc_result',
             instanceId: this.instanceId,
             id: msg.id,
             ok: true,
-            result: { ok: true, results: [{ index: 0, action: 'click', ok: true }], url: 'https://example.com/app', title: 'Mock App' }
+            result: { ok: true, results: [{ index: 0, action: 'click', ok: true, x: 420, y: 310, matched: '<button#ok>' }], url: 'https://example.com/app', title: 'Mock App' }
           })
         } else if (msg.method === 'activate_tab') {
           this.send({
@@ -372,6 +388,408 @@ async function run() {
   assert.equal(notices.length, 1, 'Scenario 6: idle tab_closed must emit 1 notice on wake')
   assert.match(notices[0].text, /已关闭/)
   console.log('[PASS] 6.6 Idle Matrix #6 (VISIBLE -> tab_closed + freeze => 1 notice)')
+
+  // 7. External AI Virtual Cursor (AI-only; strictly NO cursor on handleInput or fromUi: true)
+  const extPageId3 = makeExternalPageId(instId, 101)
+  ext2.send({ type: 'tab_visibility', instanceId: instId, tabId: 101, visibility: 'VISIBLE', url: 'https://example.com/checkout', title: 'Checkout' })
+  await sleep(25)
+  await manager.manageControl('sessA', 'tab_takeover', { pageId: extPageId3 })
+  manager.setAgentRunning('sessA', true)
+  const cursorEvents = []
+  const fakeClient = {
+    send(payload) {
+      const msg = typeof payload === 'string' ? JSON.parse(payload) : payload
+      if (msg && msg.type === 'cursor') cursorEvents.push(msg)
+    }
+  }
+  const sA = manager._getSession('sessA')
+  const tsA = manager._getTabState(sA, extPageId3)
+  tsA.clients.add(fakeClient)
+
+  // 7.1 AI _externalNavigate (not fromUi) emits cursor
+  cursorEvents.length = 0
+  await manager.open('sessA', 'https://example.com/ai-nav', { pageId: extPageId3 })
+  assert.ok(cursorEvents.length >= 1, 'AI open on external tab must emit cursor')
+  assert.match(cursorEvents[0].label, /browser_open/)
+
+  // 7.2 User UI open (fromUi: true) must NOT emit cursor
+  cursorEvents.length = 0
+  await manager.open('sessA', 'https://example.com/ui-nav', { pageId: extPageId3, fromUi: true })
+  assert.equal(cursorEvents.length, 0, 'fromUi: true open on external tab must NOT emit cursor')
+
+  // 7.3 AI _externalSnapshot emits cursor
+  cursorEvents.length = 0
+  await manager.snapshot('sessA', { pageId: extPageId3 })
+  assert.ok(cursorEvents.length >= 1, 'AI snapshot on external tab must emit cursor')
+  assert.match(cursorEvents[0].label, /browser_snapshot/)
+
+  // 7.4 AI _externalAct emits cursor with coordinates & ripple on click
+  cursorEvents.length = 0
+  await manager.act('sessA', [{ action: 'click', text: 'OK' }], { pageId: extPageId3 })
+  assert.ok(cursorEvents.length >= 1, 'AI act click on external tab must emit cursor')
+  assert.equal(cursorEvents[0].x, 420)
+  assert.equal(cursorEvents[0].y, 310)
+  assert.equal(cursorEvents[0].ripple, true)
+
+  // 7.5 Human handleInput must NEVER emit cursor (even if agentRunning is true or false)
+  cursorEvents.length = 0
+  await manager.handleInput('sessA', { type: 'mouse', event: 'down', x: 100, y: 120, button: 'left' }, extPageId3)
+  await manager.handleInput('sessA', { type: 'mouse', event: 'up', x: 100, y: 120, button: 'left' }, extPageId3)
+  await manager.handleInput('sessA', { type: 'key', event: 'press', key: 'Enter' }, extPageId3)
+  assert.equal(cursorEvents.length, 0, 'human handleInput must NEVER emit virtual cursor')
+  tsA.clients.delete(fakeClient)
+  console.log('[PASS] 7. External AI Virtual Cursor (AI open/snapshot/act emits cursor; fromUi & handleInput emit 0)')
+
+  // 8. extension-relay/background.js click/hover text-matching priority (interactive > modal > exact > smallest area)
+  {
+    const __dir = dirname(fileURLToPath(import.meta.url))
+    const bgSrc = readFileSync(join(__dir, 'extension-relay', 'background.js'), 'utf8')
+    const clickBlockStart = bgSrc.indexOf("action === 'click' || action === 'hover'")
+    assert.ok(clickBlockStart > 0, 'must find click/hover branch in extension-relay/background.js')
+    const markerStart = 'const box = await evalInTab(tabId, `(() => {'
+    const idxStart = bgSrc.indexOf(markerStart, clickBlockStart)
+    assert.ok(idxStart > 0, 'must find click/hover evalInTab locator in extension-relay/background.js')
+    const idxEnd = bgSrc.indexOf('})()`)', idxStart)
+    assert.ok(idxEnd > idxStart, 'must find end of click/hover evalInTab locator')
+    const templateBody = bgSrc.slice(idxStart + 'const box = await evalInTab(tabId, `'.length, idxEnd + '})()'.length)
+
+    function evalLocatorInMockDom({ step, action = 'click', nodes }) {
+      const code = new Function('step', 'action', 'return `' + templateBody + '`')(step, action)
+
+      const mockDocument = {
+        querySelectorAll(sel) {
+          return nodes.filter((n) => n._matchesAll(sel))
+        },
+        elementFromPoint(x, y) {
+          for (let i = nodes.length - 1; i >= 0; i--) {
+            const n = nodes[i]
+            const r = n.getBoundingClientRect()
+            if (x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height) return n
+          }
+          return null
+        }
+      }
+      const mockGetComputedStyle = (n) => n._style || { display: 'block', visibility: 'visible', opacity: '1', cursor: 'default' }
+      const fn = new Function('document', 'getComputedStyle', `return ${code}`)
+      return fn(mockDocument, mockGetComputedStyle)
+    }
+
+    function makeNode({ tag, id = '', classes = [], text = '', rect, parent = null, role = null, cursor = 'default', disabled = false }) {
+      const node = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        id,
+        classList: classes,
+        innerText: text,
+        textContent: text,
+        disabled,
+        parentNode: parent,
+        _children: [],
+        _style: { display: 'block', visibility: 'visible', opacity: '1', cursor },
+        getAttribute(name) {
+          if (name === 'role') return role
+          if (name === 'aria-modal') return classes.includes('el-dialog') ? 'true' : null
+          return null
+        },
+        getBoundingClientRect() { return rect },
+        scrollIntoView() {},
+        contains(other) {
+          let cur = other
+          while (cur) {
+            if (cur === node) return true
+            cur = cur.parentNode
+          }
+          return false
+        },
+        matches(selList) {
+          return selList.split(',').map((s) => s.trim()).some((s) => {
+            if (s === node.tagName.toLowerCase()) return true
+            if (s === '[role="button"]' && role === 'button') return true
+            if (s === '[role="dialog"]' && role === 'dialog') return true
+            if (s === '[aria-modal="true"]' && classes.includes('el-dialog')) return true
+            if (s.startsWith('.') && classes.includes(s.slice(1))) return true
+            return false
+          })
+        },
+        _matchesAll(selList) { return node.matches(selList) },
+        closest(selList) {
+          let cur = node
+          while (cur) {
+            if (cur.matches(selList)) return cur
+            cur = cur.parentNode
+          }
+          return null
+        }
+      }
+      if (parent) parent._children.push(node)
+      return node
+    }
+
+    // Build modal DOM:
+    // - Background button "确认交卷" (80x32)
+    // - Modal (.el-dialog) containing:
+    //   - Small centered non-interactive title <span class="title">确认交卷</span> (60x20, area 1200)
+    //   - Larger interactive button <button class="el-button"> with inner <span>  确认交卷  </span> (160x44, area 7040)
+    //   - Another button with multi-space text " 确认  \n 交卷 " for whitespace-collapse exact test
+    const bgBtn = makeNode({ tag: 'button', id: 'bg-submit', text: '确认交卷', rect: { left: 20, top: 20, width: 80, height: 32 }, cursor: 'pointer' })
+    const modal = makeNode({ tag: 'div', classes: ['el-dialog'], role: 'dialog', text: '确认交卷 确认 交卷', rect: { left: 300, top: 200, width: 420, height: 240 } })
+    const modalTitle = makeNode({ tag: 'span', classes: ['title'], text: '确认交卷', rect: { left: 480, top: 220, width: 60, height: 20 }, parent: modal })
+    const modalBtn = makeNode({ tag: 'button', classes: ['el-button', 'el-button--primary'], text: '  确认交卷  ', rect: { left: 430, top: 360, width: 160, height: 44 }, parent: modal, cursor: 'pointer' })
+    const modalBtnSpan = makeNode({ tag: 'span', text: '  确认交卷  ', rect: { left: 460, top: 372, width: 100, height: 20 }, parent: modalBtn, cursor: 'pointer' })
+    const spacedBtn = makeNode({ tag: 'button', id: 'spaced-btn', classes: ['el-button'], text: ' 确认  \n 交卷 ', rect: { left: 310, top: 360, width: 110, height: 44 }, parent: modal, cursor: 'pointer' })
+    const allNodes = [bgBtn, modal, modalTitle, modalBtn, modalBtnSpan, spacedBtn]
+
+    // Case 8.1: text="确认交卷" (non-exact) must hit modal <button.el-button.el-button--primary>, NOT small modalTitle <span> and NOT bgBtn
+    const res1 = evalLocatorInMockDom({ step: { text: '确认交卷' }, nodes: allNodes })
+    assert.equal(res1.matched, '<button.el-button.el-button--primary>', 'must hit modal interactive button over smaller non-interactive modal title and background button')
+    assert.equal(res1.x, 510, 'center x must be computed from promoted <button> (430 + 160/2)')
+    assert.equal(res1.y, 382, 'center y must be computed from promoted <button> (360 + 44/2)')
+
+    // Case 8.2: whitespace-normalized exact match ("确认 交卷" matches " 确认  \n 交卷 ")
+    const res2 = evalLocatorInMockDom({ step: { text: '确认 交卷', exact: true }, nodes: allNodes })
+    assert.equal(res2.matched, '<button#spaced-btn.el-button>', 'exact match must normalize whitespace')
+    console.log('[PASS] 8. extension-relay text-matching priority (interactive > modal > exact > area + ancestor promotion + normText)')
+  }
+
+  // 9. Real-time ai-cursor push during external act (no duplicate post-RPC cursor; ignored when agentRunning=false)
+  {
+    const rtEvents = []
+    const rtClient = {
+      send(payload) {
+        const msg = typeof payload === 'string' ? JSON.parse(payload) : payload
+        if (msg && msg.type === 'cursor') rtEvents.push(msg)
+      }
+    }
+    tsA.clients.add(rtClient)
+    ext2.emitRealtimeCursorOnAct = true
+    manager.setAgentRunning('sessA', true)
+    await manager.act('sessA', [{ action: 'click', text: 'OK' }], { pageId: extPageId3 })
+    assert.equal(rtEvents.length, 1, 'real-time ai-cursor must emit once and suppress duplicate post-RPC fallback')
+    assert.equal(rtEvents[0].x, 333)
+    assert.equal(rtEvents[0].y, 222)
+    assert.equal(rtEvents[0].ripple, true)
+
+    // When agentRunning is false, direct ai-cursor event must be ignored
+    manager.setAgentRunning('sessA', false)
+    rtEvents.length = 0
+    ext2.send({ type: 'ai-cursor', instanceId: instId, tabId: 101, x: 50, y: 60, action: 'click', label: 'stale', ripple: true })
+    await sleep(25)
+    assert.equal(rtEvents.length, 0, 'ai-cursor must be ignored when agentRunning is false')
+    ext2.emitRealtimeCursorOnAct = false
+    tsA.clients.delete(rtClient)
+    console.log('[PASS] 9. Real-time ai-cursor push (single emit, no post-RPC duplicate, gated by agentRunning)')
+  }
+
+  // 10. client.js hasUiBlockHook & insertElementTokenIntoComposer fallback (works when __dshPageBlock has no insertElementToken)
+  {
+    const __dir = dirname(fileURLToPath(import.meta.url))
+    const clientSrc = readFileSync(join(__dir, 'client.js'), 'utf8')
+    const startIdx = clientSrc.indexOf('function hasUiBlockHook()')
+    const endIdx = clientSrc.indexOf('function BrowserIcon(size)')
+    assert.ok(startIdx > 0 && endIdx > startIdx, 'must locate hasUiBlockHook/insertElementTokenIntoComposer in client.js')
+    const snippet = clientSrc.slice(startIdx, endIdx)
+
+    let setterCalled = false
+    let inputDispatched = false
+    let focused = false
+    let selRange = null
+    class FakeTextArea {
+      constructor() {
+        this._v = 'hello'
+        this.selectionStart = 5
+        this.selectionEnd = 5
+        this.disabled = false
+        this.readOnly = false
+        this.classList = { contains: () => false }
+      }
+      get value() { return this._v }
+      set value(v) { setterCalled = true; this._v = String(v) }
+      getAttribute() { return null }
+      closest() { return null }
+      getBoundingClientRect() { return { width: 520, height: 64, bottom: 780 } }
+      focus() { focused = true }
+      setSelectionRange(a, b) { selRange = [a, b]; this.selectionStart = a; this.selectionEnd = b }
+      dispatchEvent(ev) { if (ev && ev.type === 'input') inputDispatched = true }
+    }
+    const ta = new FakeTextArea()
+    const mockWin = {
+      __dshPageBlock: { version: '0.2.3' }, // no insertElementToken
+      HTMLTextAreaElement: FakeTextArea,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+    }
+    const mockDoc = {
+      activeElement: ta,
+      querySelectorAll: (s) => (s.includes('textarea') ? [ta] : [])
+    }
+    const exportsObj = new Function('window', 'document', 'Event', `${snippet}\nreturn { hasUiBlockHook, insertElementTokenIntoComposer }`)(
+      mockWin,
+      mockDoc,
+      class FakeEvent { constructor(t, o) { this.type = t; this.bubbles = !!(o && o.bubbles) } }
+    )
+    assert.equal(exportsObj.hasUiBlockHook(), true, 'hasUiBlockHook must return true when window.__dshPageBlock exists even without insertElementToken')
+    const okFallback = exportsObj.insertElementTokenIntoComposer('element«DOM Path: #ok»', '<button>')
+    assert.equal(okFallback, true)
+    assert.equal(setterCalled, true, 'must invoke native HTMLTextAreaElement.prototype.value setter')
+    assert.equal(inputDispatched, true, 'must dispatch bubbling input event for React')
+    assert.equal(focused, true)
+    assert.equal(ta.value, 'hello element«DOM Path: #ok» ')
+    assert.deepEqual(selRange, [ta.value.length, ta.value.length])
+
+    // When insertElementToken IS provided, prefer it
+    let directToken = null
+    mockWin.__dshPageBlock.insertElementToken = (t) => { directToken = t }
+    assert.equal(exportsObj.insertElementTokenIntoComposer('element«DOM Path: #v2»', '<button>'), true)
+    assert.equal(directToken, 'element«DOM Path: #v2»')
+    console.log('[PASS] 10. client.js hasUiBlockHook & composer textarea fallback verified')
+  }
+
+  // --------------------------------------------------------------------------
+  // 11. UiBlockCaptureBridge external-tab discovery, screenshot merge,
+  //     hidden-tab tolerance & extension-relay dsh-capture-fetch bridge
+  // --------------------------------------------------------------------------
+  {
+    const dir = dirname(fileURLToPath(import.meta.url))
+    const manifest = JSON.parse(readFileSync(join(dir, 'extension-relay', 'manifest.json'), 'utf8'))
+    assert.ok(
+      Array.isArray(manifest.host_permissions) && manifest.host_permissions.includes('<all_urls>'),
+      'extension-relay/manifest.json must include <all_urls> in host_permissions'
+    )
+
+    const extPageVisible = makeExternalPageId('inst-cap', 701)
+    const extPageHidden = makeExternalPageId('inst-cap', 702)
+    const extPageInternal = makeExternalPageId('inst-cap', 703)
+    const fakeTabs = new Map([
+      [extPageVisible, { pageId: extPageVisible, instanceId: 'inst-cap', tabId: 701, url: 'https://example.com/a', title: 'Page A', visibility: 'VISIBLE' }],
+      [extPageHidden, { pageId: extPageHidden, instanceId: 'inst-cap', tabId: 702, url: 'https://example.com/b', title: 'Page B', visibility: 'BACKGROUND' }],
+      [extPageInternal, { pageId: extPageInternal, instanceId: 'inst-cap', tabId: 703, url: 'chrome://settings', title: 'Settings', visibility: 'VISIBLE' }]
+    ])
+    const rpcCalls = []
+    const fakeHub = {
+      listExternalBrowsers: () => [{
+        instanceId: 'inst-cap',
+        connected: true,
+        tabs: Array.from(fakeTabs.values())
+      }],
+      getTab: (pid) => fakeTabs.get(pid) || null,
+      isInstanceConnected: () => true,
+      rpc: async (pid, method, params, timeoutMs) => {
+        rpcCalls.push({ pid, method, params, timeoutMs })
+        if (pid === extPageVisible) {
+          return {
+            ok: true,
+            files: [{ path: 'index.html', content: '<html></html>', bytes: 13 }],
+            report: { bytes: 13, files: [{ path: 'index.html', bytes: 13 }], screenshot: { path: 'reference/viewport.png' } },
+            screenshotBase64: Buffer.from('PNGDATA1234').toString('base64'),
+            screenshotError: ''
+          }
+        }
+        return {
+          ok: true,
+          files: [{ path: 'index.html', content: '<html>hidden</html>', bytes: 19 }],
+          report: { bytes: 19, files: [{ path: 'index.html', bytes: 19 }], screenshot: { path: 'reference/viewport.png' } },
+          screenshotBase64: '',
+          screenshotError: 'Page is not visible'
+        }
+      }
+    }
+    const fakeManager = {
+      listAliveTabs: () => [{
+        sessionId: 'sess-built',
+        pageId: 'p1',
+        url: 'https://builtin.example/',
+        title: 'Builtin',
+        active: true,
+        page: { isClosed: () => false }
+      }],
+      relayHub: fakeHub
+    }
+    const bridge = new UiBlockCaptureBridge({ manager: fakeManager, getPort: () => 4000, dshHome: dir })
+    bridge._loadExtractorSource = async () => 'globalThis.dshPageCapture = { extract: async () => ({ files: [], report: {} }) };'
+    const sentResults = []
+    bridge._sendResult = async (_baseUrl, taskId, payload) => { sentResults.push({ taskId, payload }) }
+
+    const rows1 = await bridge._collectAliveTabs()
+    const rows2 = await bridge._collectAliveTabs()
+    assert.equal(rows1.length, 4, 'must merge 1 built-in + 3 external tabs')
+    const visRow = rows1.find((r) => r._item && r._item.pageId === extPageVisible)
+    const hidRow = rows1.find((r) => r._item && r._item.pageId === extPageHidden)
+    const intRow = rows1.find((r) => r._item && r._item.pageId === extPageInternal)
+    assert.ok(visRow && visRow.capturable === true && visRow._item.source === 'external')
+    assert.ok(hidRow && hidRow.capturable === true && hidRow._item.visibility === 'BACKGROUND')
+    assert.ok(intRow && intRow.capturable === false, 'chrome://settings must be marked non-capturable')
+    assert.equal(
+      visRow.tabId,
+      rows2.find((r) => r._item && r._item.pageId === extPageVisible).tabId,
+      'external tabId must remain stable across polls'
+    )
+
+    // Execute capture on visible external tab -> merges reference/viewport.png
+    await bridge._runTask('http://127.0.0.1:4000', { id: 't-vis', tabId: visRow.tabId }, rows1)
+    assert.equal(rpcCalls[0].method, 'uiBlockCapture')
+    assert.equal(rpcCalls[0].timeoutMs, 120000)
+    const visRes = sentResults[0].payload
+    assert.equal(visRes.ok, true)
+    assert.equal(visRes.report.hiddenTab, undefined)
+    const shotFile = visRes.files.find((f) => f.path === 'reference/viewport.png')
+    assert.ok(shotFile && shotFile.base64 === true && shotFile.bytes === 11)
+    assert.equal(visRes.report.screenshot.mime, 'image/png')
+    assert.equal(visRes.report.screenshot.bytes, 11)
+    assert.equal(visRes.report.bytes, 24)
+
+    // Execute capture on hidden external tab with screenshotError -> succeeds with hiddenTab: true & screenshot.error
+    await bridge._runTask('http://127.0.0.1:4000', { id: 't-hid', tabId: hidRow.tabId }, rows1)
+    const hidRes = sentResults[1].payload
+    assert.equal(hidRes.ok, true)
+    assert.equal(hidRes.report.hiddenTab, true)
+    assert.equal(hidRes.report.screenshot.error, 'Page is not visible')
+
+    // Verify in-page dsh-capture-fetch shim in extension-relay/background.js
+    const bgSrc = readFileSync(join(dir, 'extension-relay', 'background.js'), 'utf8')
+    assert.ok(bgSrc.includes("method === 'uiBlockCapture'"))
+    assert.ok(bgSrc.includes("Runtime.addBinding', { name: '__dshRelayCaptureFetch' }"))
+    assert.ok(bgSrc.includes("Runtime.removeBinding', { name: '__dshRelayCaptureFetch' }"))
+    const shimStart = bgSrc.indexOf('const hadChrome = typeof globalThis.chrome')
+    const shimEnd = bgSrc.indexOf('        let screenshotBase64', shimStart)
+    assert.ok(shimStart > 0 && shimEnd > shimStart)
+    const shimBody = bgSrc.slice(shimStart, shimEnd).replace(/\}\)\(\)`\)\s*$/, '')
+
+    const origSend = () => 'orig-return'
+    const fakeGlobal = {
+      chrome: { runtime: { sendMessage: origSend } },
+      __dshRelayCaptureFetch: (payloadStr) => {
+        const req = JSON.parse(payloadStr)
+        queueMicrotask(() => {
+          fakeGlobal.__dshRelayCaptureResolve(req.reqId, {
+            ok: true,
+            base64: 'YWJj',
+            mime: 'text/css',
+            bytes: 3,
+            via: 'background'
+          })
+        })
+      },
+      dshPageCapture: {
+        extract: async (_doc, o) => {
+          const r1 = await fakeGlobal.chrome.runtime.sendMessage({ type: 'dsh-capture-fetch', url: 'https://cdn.example/a.css', maxBytes: 1024 })
+          const r2 = await new Promise((resolve) => {
+            fakeGlobal.chrome.runtime.sendMessage({ type: 'dsh-capture-fetch', url: 'https://cdn.example/b.css', maxBytes: 1024 }, resolve)
+          })
+          const passthrough = fakeGlobal.chrome.runtime.sendMessage({ type: 'other-msg' })
+          return { files: [{ path: 'a.css', content: r1.base64 }], report: { r1, r2, passthrough, opts: o } }
+        }
+      }
+    }
+    const shimFn = new Function('globalThis', 'document', 'opts', `return (async () => {\n${shimBody}\n})()`)
+    const shimOut = await shimFn(fakeGlobal, {}, { origin: 'https://example.com' })
+    assert.equal(shimOut.report.r1.ok, true)
+    assert.equal(shimOut.report.r1.via, 'background')
+    assert.equal(shimOut.report.r2.ok, true)
+    assert.equal(shimOut.report.passthrough, 'orig-return')
+    assert.equal(fakeGlobal.chrome.runtime.sendMessage, origSend, 'chrome.runtime.sendMessage must be restored in finally')
+    assert.equal(fakeGlobal.__dshRelayCaptureResolve, undefined, '__dshRelayCaptureResolve must be cleaned up in finally')
+
+    console.log('[PASS] 11. UiBlockCaptureBridge external-tab capture, screenshot merge & dsh-capture-fetch bridge verified')
+  }
 
   // Cleanup
   await ext2.close()

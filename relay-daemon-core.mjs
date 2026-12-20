@@ -190,10 +190,11 @@ export class RelayDaemonCore {
         return
       }
       const globalId = `grpc_${this._nextRpcSeq++}`
+      const effectiveTimeoutMs = msg.method === 'uiBlockCapture' ? Math.max(this.rpcTimeoutMs, 120000) : this.rpcTimeoutMs
       const timer = setTimeout(() => {
         this.rpcRoutes.delete(globalId)
         this._send(conn, { type: 'rpc_result', chromeId, id: msg.id, ok: false, errorCode: 'RPC_TIMEOUT', error: `RPC ${msg.method} timed out` })
-      }, this.rpcTimeoutMs)
+      }, effectiveTimeoutMs)
       if (timer && typeof timer.unref === 'function') timer.unref()
       this.rpcRoutes.set(globalId, { dshId: conn.dshInstanceId, originalId: msg.id, chromeId, tabId, timer })
       this._send(chromeConn, { type: 'rpc', id: globalId, method: msg.method, params: msg.params || {} })
@@ -296,6 +297,23 @@ export class RelayDaemonCore {
       const tabId = Number(msg.tabId)
       const owner = this.tabOwner.get(tabKey(id, tabId))
       if (owner) this._sendDsh(owner, id, { type: 'frame', instanceId: id, tabId, data: msg.data, meta: msg.meta })
+      return
+    }
+    if (msg.type === 'ai-cursor') {
+      const tabId = Number(msg.tabId)
+      const owner = this.tabOwner.get(tabKey(id, tabId))
+      if (owner) {
+        this._sendDsh(owner, id, {
+          type: 'ai-cursor',
+          instanceId: id,
+          tabId,
+          x: msg.x,
+          y: msg.y,
+          action: msg.action,
+          label: msg.label,
+          ripple: !!msg.ripple
+        })
+      }
       return
     }
     if (msg.type === 'rpc_result') {

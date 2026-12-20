@@ -16,9 +16,8 @@
     }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .title { font-size: 14px; font-weight: 600; }
-    .sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
     .card {
-      margin-top: 12px;
+      margin-top: 10px;
       padding: 10px 12px;
       border-radius: 10px;
       background: rgba(255,255,255,0.05);
@@ -31,6 +30,7 @@
     }
     .pill.ok { background: rgba(16,185,129,0.2); color: #34d399; }
     .pill.warn { background: rgba(245,158,11,0.2); color: #fbbf24; }
+    .pill.err { background: rgba(248,113,113,0.2); color: #f87171; }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
     .switch {
       position: relative; width: 42px; height: 24px; border-radius: 99px;
@@ -43,25 +43,44 @@
       transition: transform .15s;
     }
     .switch.on::after { transform: translateX(18px); }
-    select, button.btn {
-      width: 100%; padding: 7px 10px; border-radius: 7px;
-      border: 1px solid rgba(255,255,255,0.14);
-      background: rgba(0,0,0,0.25); color: #eef2f6; font: inherit; font-size: 12px;
+    .inst-header { font-size: 12px; margin-bottom: 7px; color: #cbd5e1; }
+    .inst-list { display: flex; flex-direction: column; gap: 6px; }
+    .inst-item {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: #181c22; color: #e2e8f0;
+      font: inherit; font-size: 12px; text-align: left;
+      cursor: pointer; transition: background .12s, border-color .12s;
     }
-    button.btn { cursor: pointer; background: rgba(255,255,255,0.09); margin-top: 8px; }
-    button.btn:hover { background: rgba(255,255,255,0.16); }
-    .kv { display: flex; justify-content: space-between; font-size: 12px; margin-top: 6px; color: #cbd5e1; }
-    .err { margin-top: 8px; font-size: 11px; color: #f87171; word-break: break-all; }
-    .footer { margin-top: 10px; display: flex; justify-content: space-between; font-size: 11px; color: #94a3b8; }
-    a { color: #60a5fa; text-decoration: none; cursor: pointer; }
+    .inst-item:hover { background: #1f252e; border-color: rgba(255,255,255,0.22); }
+    .inst-item.selected {
+      background: rgba(16,185,129,0.14);
+      border-color: rgba(16,185,129,0.45);
+      color: #ecfdf5;
+    }
+    .inst-item.selected:hover { background: rgba(16,185,129,0.19); border-color: rgba(16,185,129,0.58); }
+    .inst-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .inst-dot {
+      width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+      background: #10b981; box-shadow: 0 0 0 2px rgba(16,185,129,0.18);
+    }
+    .inst-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .inst-badge {
+      flex-shrink: 0; font-size: 11px; line-height: 1; padding: 3px 6px; border-radius: 99px;
+      background: rgba(16,185,129,0.22); color: #34d399; font-weight: 500;
+    }
+    .inst-empty {
+      padding: 8px 10px; border-radius: 8px;
+      border: 1px dashed rgba(255,255,255,0.12);
+      background: #181c22; color: #94a3b8; font-size: 12px; text-align: center;
+    }
+    .err-box { margin-top: 8px; font-size: 11px; color: #f87171; word-break: break-all; }
   </style>
 </head>
 <body>
   <div class="row">
-    <div>
-      <div class="title">DSH 真实浏览器中继</div>
-      <div class="sub">关闭时完全静默 · 按需附着无常驻黄条</div>
-    </div>
+    <div class="title">DSH 真实浏览器中继</div>
     <button id="toggleBtn" class="switch" type="button" aria-label="总开关"></button>
   </div>
 
@@ -70,28 +89,14 @@
       <span>连接状态</span>
       <span id="statusPill" class="pill"><span class="dot"></span><span id="statusText">已关闭</span></span>
     </div>
-    <div class="kv"><span>实例标识</span><span id="instId">-</span></div>
-    <div class="kv"><span>本地中继</span><span id="curPort">-</span></div>
-    <div class="kv"><span>同步标签页 / 附着数</span><span id="counts">0 / 0</span></div>
-    <div id="errBox" class="err" style="display:none"></div>
+    <div id="errBox" class="err-box" style="display:none"></div>
   </div>
 
-  <div class="card" id="instanceCard" style="display:none">
-    <div style="font-size:12px;margin-bottom:6px;color:#cbd5e1;">当前窗口归属实例</div>
-    <select id="instanceSelect"></select>
+  <div class="card" id="instanceCard">
+    <div class="inst-header">当前窗口连接的 DSH 实例</div>
+    <div id="instanceList" class="inst-list" role="radiogroup" aria-label="当前窗口连接的 DSH 实例"></div>
   </div>
 
-  <div class="card">
-    <div class="row">
-      <button id="rescanBtn" class="btn" type="button" style="margin-top:0;">重新连接中继</button>
-      <button id="detachBtn" class="btn" type="button" style="margin-top:0;">立即断开调试器</button>
-    </div>
-  </div>
-
-  <div class="footer">
-    <span>本地环回 127.0.0.1</span>
-    <a id="openOptions">高级设置</a>
-  </div>
   <script src="popup.js"></script>
 </body>
 </html>

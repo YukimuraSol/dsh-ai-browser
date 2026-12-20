@@ -167,6 +167,21 @@ export function apply(ctx, config = {}) {
   const captureBridge = new UiBlockCaptureBridge({
     manager,
     getPort: () => ctx.webServer && ctx.webServer.port,
+    getAuthUrl: (rawBaseUrl) => {
+      try {
+        const connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection
+        if (connection && typeof connection.authenticatedUrl === 'function') {
+          return connection.authenticatedUrl(rawBaseUrl)
+        }
+        if (typeof ctx.emit === 'function') {
+          const entries = []
+          ctx.emit('webserver/entry-url', rawBaseUrl, entries)
+          const hit = entries.find((e) => typeof e?.url === 'string' && e.url.length > 0)
+          if (hit) return hit.url
+        }
+      } catch {}
+      return rawBaseUrl
+    },
     dshHome
   })
   captureBridge.start()
@@ -469,8 +484,10 @@ export function apply(ctx, config = {}) {
               await manager.openExternalTabInSidebar(sid, String(msg.pageId), { focusForeground: !!msg.focusForeground })
             } else if (msg.type === 'ext-switch-builtin') {
               await manager.manageControl(sid, 'tab_new', {})
-            } else if (msg.type === 'close' || msg.type === 'ext-close-placeholder') {
+            } else if (msg.type === 'close') {
               await manager.setSidebarClosed(sid, boundPageId, { forceClose: true })
+            } else if (msg.type === 'ext-close-placeholder') {
+              await manager.setSidebarClosed(sid, boundPageId, { forceClose: true, notifyUi: true })
             }
           } catch (err) {
             const rawMsg = err && err.message ? err.message : String(err)

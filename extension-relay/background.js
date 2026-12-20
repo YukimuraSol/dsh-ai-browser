@@ -521,10 +521,69 @@ async function reconcileAllWatchedTabs() {
   }
 }
 
+const captureBindingHandlers = new Map()
+
+function arrayBufferToBase64(ab) {
+  const bytes = new Uint8Array(ab)
+  const chunkSize = 0x8000
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
+}
+
+async function fetchResourceForCapture(url, maxBytes) {
+  const rawUrl = String(url || '').trim()
+  if (!/^https?:\/\//i.test(rawUrl)) {
+    return { ok: false, error: 'unsupported protocol' }
+  }
+  const limit = Math.min(Math.max(1, Number(maxBytes) || (16 * 1024 * 1024)), 16 * 1024 * 1024)
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => { try { ctrl.abort() } catch {} }, 15000)
+  try {
+    const res = await fetch(rawUrl, {
+      credentials: 'include',
+      redirect: 'follow',
+      signal: ctrl.signal
+    })
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}`, httpStatus: res.status }
+    }
+    const cl = Number(res.headers.get('content-length') || 0)
+    if (cl > limit) {
+      return { ok: false, error: `response too large (${cl} > ${limit})` }
+    }
+    const buf = await res.arrayBuffer()
+    if (buf.byteLength > limit) {
+      return { ok: false, error: `response too large (${buf.byteLength} > ${limit})` }
+    }
+    const mime = String(res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream'
+    return {
+      ok: true,
+      base64: arrayBufferToBase64(buf),
+      mime,
+      bytes: buf.byteLength,
+      via: 'background'
+    }
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (!enabled || !wsConnected) return
   const tabId = source && source.tabId
   if (typeof tabId !== 'number') return
+  if (method === 'Runtime.bindingCalled' && params && params.name === '__dshRelayCaptureFetch') {
+    const handler = captureBindingHandlers.get(tabId)
+    if (handler) {
+      try { handler(params.payload) } catch {}
+    }
+    return
+  }
+  if (!enabled || !wsConnected) return
   if (method === 'Page.screencastFrame' && params && params.data) {
     if (params.sessionId != null) {
       cdpSend(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {})
@@ -552,6 +611,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 chrome.debugger.onDetach.addListener((source) => {
   const tabId = source && source.tabId
   if (typeof tabId !== 'number') return
+  captureBindingHandlers.delete(tabId)
   const d = debuggerState.get(tabId)
   if (d) {
     clearDetachTimer(d)
@@ -579,6 +639,20 @@ async function evalInTab(tabId, expression) {
     throw new Error(desc)
   }
   return res && res.result ? res.result.value : undefined
+}
+
+function emitAiCursor(tabId, payload) {
+  if (!payload || !Number.isFinite(Number(payload.x)) || !Number.isFinite(Number(payload.y))) return
+  sendWs({
+    type: 'ai-cursor',
+    instanceId,
+    tabId,
+    x: Math.round(Number(payload.x)),
+    y: Math.round(Number(payload.y)),
+    action: String(payload.action || ''),
+    label: String(payload.label || ''),
+    ripple: !!payload.ripple
+  })
 }
 
 async function execRpcCommand(tabId, method, params = {}) {
@@ -835,12 +909,23 @@ async function execRpcCommand(tabId, method, params = {}) {
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
             const dy = Number(step.dy) || 0
+            let sx = null
+            let sy = null
+            const hint = String(step.selector || '').trim().slice(0, 18)
+            const scrollLabel = hint ? `browser_act · 滚动 ${hint}` : 'browser_act · 滚动'
             if (step.selector) {
+              const pos = await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) throw new Error('Selector not found'); const r = el.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`)
+              if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+                sx = pos.x
+                sy = pos.y
+                emitAiCursor(tabId, { x: sx, y: sy, action: 'scroll', label: scrollLabel, ripple: false })
+              }
               await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) throw new Error('Selector not found'); el.scrollBy(${dx}, ${dy}); })()`)
             } else {
               const cached = tabCache.get(tabId)
-              const sx = Number.isFinite(Number(step.x)) ? Number(step.x) : Math.round(((cached && cached.width) || 1280) / 2)
-              const sy = Number.isFinite(Number(step.y)) ? Number(step.y) : Math.round(((cached && cached.height) || 800) / 2)
+              sx = Number.isFinite(Number(step.x)) ? Number(step.x) : Math.round(((cached && cached.width) || 1280) / 2)
+              sy = Number.isFinite(Number(step.y)) ? Number(step.y) : Math.round(((cached && cached.height) || 800) / 2)
+              emitAiCursor(tabId, { x: sx, y: sy, action: 'scroll', label: scrollLabel, ripple: false })
               await cdpSend(tabId, 'Input.dispatchMouseEvent', {
                 type: 'mouseWheel',
                 x: sx,
@@ -849,7 +934,7 @@ async function execRpcCommand(tabId, method, params = {}) {
                 deltaY: dy
               })
             }
-            results.push({ index: i, action, ok: true })
+            results.push({ index: i, action, ok: true, ...(sx !== null && sy !== null ? { x: Math.round(sx), y: Math.round(sy) } : {}) })
           } else if (action === 'text') {
             const sel = JSON.stringify(String(step.selector || 'body'))
             const maxChars = Math.min(8000, Math.max(50, Number(step.maxChars) || 1500))
@@ -867,14 +952,19 @@ async function execRpcCommand(tabId, method, params = {}) {
           } else if (action === 'click' || action === 'hover') {
             let cx = Number(step.x)
             let cy = Number(step.y)
+            let matchedDesc = null
             const usedLocator = !Number.isFinite(cx) || !Number.isFinite(cy)
             if (usedLocator) {
               const box = await evalInTab(tabId, `(() => {
                 const sel = ${JSON.stringify(step.selector ? String(step.selector) : '')};
-                const target = ${JSON.stringify(step.text ? String(step.text) : '')};
+                const targetRaw = ${JSON.stringify(step.text ? String(step.text) : '')};
                 const exact = ${step.exact ? 'true' : 'false'};
                 const force = ${step.force ? 'true' : 'false'};
                 const isClick = ${action === 'click' ? 'true' : 'false'};
+                const normText = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
+                const target = normText(targetRaw);
+                const INTERACTIVE_SEL = 'button,a,[role="button"],[role="tab"],[role="menuitem"],input[type="button"],input[type="submit"]';
+                const MODAL_SEL = 'dialog[open],[role="dialog"],[aria-modal="true"],.el-dialog,.el-message-box,.ant-modal,.modal,.dialog';
                 const describe = (n) => {
                   if (!n || n.nodeType !== 1) return String(n);
                   let s = n.tagName.toLowerCase();
@@ -889,23 +979,45 @@ async function execRpcCommand(tabId, method, params = {}) {
                   const r = n.getBoundingClientRect();
                   return r.width > 0 && r.height > 0;
                 };
+                const getText = (n) => normText(n.innerText || n.textContent || n.value || n.getAttribute('aria-label') || '');
+                const isInteractive = (n) => {
+                  if (!n || n.nodeType !== 1) return false;
+                  if (n.matches(INTERACTIVE_SEL) || n.closest(INTERACTIVE_SEL)) return true;
+                  try { return getComputedStyle(n).cursor === 'pointer'; } catch { return false; }
+                };
+                const inModal = (n) => !!(n && n.closest && n.closest(MODAL_SEL));
                 const rawList = sel
                   ? Array.from(document.querySelectorAll(sel))
                   : Array.from(document.querySelectorAll('a,button,[role="button"],[role="tab"],[role="menuitem"],li,span,div,label,input,textarea'));
                 let cands = rawList.filter(isVis);
                 if (target) {
                   cands = cands.filter((n) => {
-                    const t = (n.innerText || n.textContent || n.value || n.getAttribute('aria-label') || '').trim();
+                    const t = getText(n);
                     return exact ? t === target : t.includes(target);
                   });
                   cands.sort((a, b) => {
+                    if (!sel) {
+                      const ia = isInteractive(a) ? 0 : 1;
+                      const ib = isInteractive(b) ? 0 : 1;
+                      if (ia !== ib) return ia - ib;
+                      const ma = inModal(a) ? 0 : 1;
+                      const mb = inModal(b) ? 0 : 1;
+                      if (ma !== mb) return ma - mb;
+                    }
+                    const ea = getText(a) === target ? 0 : 1;
+                    const eb = getText(b) === target ? 0 : 1;
+                    if (ea !== eb) return ea - eb;
                     const ra = a.getBoundingClientRect();
                     const rb = b.getBoundingClientRect();
                     return (ra.width * ra.height) - (rb.width * rb.height);
                   });
                 }
-                const el = cands[0] || null;
+                let el = cands[0] || null;
                 if (!el) throw new Error('Element not found or not visible');
+                const clickableAncestor = el.closest('button, a, [role="button"]');
+                if (clickableAncestor && isVis(clickableAncestor)) {
+                  el = clickableAncestor;
+                }
                 if (isClick && !force && (el.disabled || el.getAttribute('aria-disabled') === 'true')) {
                   throw new Error('Element is disabled: ' + describe(el));
                 }
@@ -923,10 +1035,18 @@ async function execRpcCommand(tabId, method, params = {}) {
                     throw new Error('Element is obscured: ' + describe(hit) + ' intercepts pointer events at (' + Math.round(x) + ', ' + Math.round(y) + ')');
                   }
                 }
-                return { x, y };
+                return { x, y, matched: describe(el) };
               })()`)
               cx = box.x
               cy = box.y
+              matchedDesc = box.matched || null
+            }
+            const actLabelWord = action === 'click' ? '点击' : '悬停'
+            const actHint = String(step.text || step.selector || matchedDesc || '').trim().slice(0, 18)
+            const cursorLabel = actHint ? `browser_act · ${actLabelWord} ${actHint}` : `browser_act · ${actLabelWord}`
+            emitAiCursor(tabId, { x: cx, y: cy, action, label: cursorLabel, ripple: action === 'click' })
+            if (action === 'click') {
+              await sleep(80)
             }
             await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'none' })
             if (action === 'click') {
@@ -934,10 +1054,20 @@ async function execRpcCommand(tabId, method, params = {}) {
               await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: btn, clickCount: 1 })
               await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: btn, clickCount: 1 })
             }
-            results.push({ index: i, action, ok: true, x: Math.round(cx), y: Math.round(cy), hitTest: usedLocator ? 'ok' : 'coords' })
+            results.push({ index: i, action, ok: true, x: Math.round(cx), y: Math.round(cy), hitTest: usedLocator ? 'ok' : 'coords', ...(matchedDesc ? { matched: matchedDesc } : {}) })
           } else if (action === 'fill') {
             const sel = JSON.stringify(String(step.selector || ''))
             const val = JSON.stringify(String(step.value ?? ''))
+            const pos = await evalInTab(tabId, `(() => {
+              const el = document.querySelector(${sel});
+              if (!el) throw new Error('Input element not found');
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+            })()`)
+            if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+              const fillHint = String(step.selector || '').trim().slice(0, 18)
+              emitAiCursor(tabId, { x: pos.x, y: pos.y, action: 'fill', label: fillHint ? `browser_act · 输入 ${fillHint}` : 'browser_act · 输入', ripple: false })
+            }
             await evalInTab(tabId, `(() => {
               const el = document.querySelector(${sel});
               if (!el) throw new Error('Input element not found');
@@ -954,7 +1084,7 @@ async function execRpcCommand(tabId, method, params = {}) {
                 el.dispatchEvent(new Event('input', { bubbles: true }));
               }
             })()`)
-            results.push({ index: i, action, ok: true })
+            results.push({ index: i, action, ok: true, ...(pos ? { x: pos.x, y: pos.y } : {}) })
           } else if (action === 'select') {
             const sel = JSON.stringify(String(step.selector || ''))
             const val = JSON.stringify(step.value !== undefined ? String(step.value) : null)
@@ -995,7 +1125,335 @@ async function execRpcCommand(tabId, method, params = {}) {
     }
 
     if (method === 'pick') {
-      return null
+      const action = String((params && params.action) || '').trim()
+      if (action === 'clear') {
+        await evalInTab(tabId, '(() => { window.__dshAbPick = null; return true; })()').catch(() => {})
+        return null
+      }
+      const px = Number(params && params.x) || 0
+      const py = Number(params && params.y) || 0
+      const deltaY = Number(params && params.deltaY) || 0
+      const key = String((params && params.key) || '')
+      return evalInTab(tabId, `(() => {
+        const action = ${JSON.stringify(action)};
+        const x = ${JSON.stringify(px)};
+        const y = ${JSON.stringify(py)};
+        const deltaY = ${JSON.stringify(deltaY)};
+        const key = ${JSON.stringify(key)};
+        const PICK_MAX_ATTRS = 8;
+        const PICK_MAX_TEXT = 80;
+        const PICK_TOKEN_OPEN = 'element\\u00ab';
+        const PICK_TOKEN_CLOSE = '\\u00bb';
+        function pickSelector(el) {
+          if (el.id) return '#' + CSS.escape(el.id);
+          const parts = [];
+          let cur = el;
+          while (cur && parts.length < 4) {
+            let part = cur.tagName.toLowerCase();
+            const classes = [];
+            for (let i = 0; i < cur.classList.length && classes.length < 2; i += 1) {
+              classes.push(CSS.escape(cur.classList[i]));
+            }
+            if (classes.length) part += '.' + classes.join('.');
+            const sameTag = [];
+            if (cur.parentElement) {
+              const kids = cur.parentElement.children;
+              for (let j = 0; j < kids.length; j += 1) {
+                if (kids[j].tagName === cur.tagName) sameTag.push(kids[j]);
+              }
+            }
+            if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')';
+            parts.unshift(part);
+            cur = cur.parentElement;
+          }
+          return parts.join(' > ');
+        }
+        function pickEscape(text) {
+          return String(text).replace(/\\\\/g, '\\\\\\\\').replace(/\\u00ab/g, '\\\\u00ab').replace(/\\u00bb/g, '\\\\u00bb');
+        }
+        function pickHtmlElement(el) {
+          const attrs = el.attributes;
+          const parts = [];
+          for (let i = 0; i < attrs.length && i < PICK_MAX_ATTRS; i += 1) {
+            parts.push(attrs[i].name + '="' + String(attrs[i].value).replace(/"/g, '\\\\"') + '"');
+          }
+          if (attrs.length > PICK_MAX_ATTRS) parts.push('...+' + (attrs.length - PICK_MAX_ATTRS) + ' more');
+          const tag = el.tagName.toLowerCase();
+          const text = String(el.textContent || '').trim().replace(/\\s+/g, ' ');
+          return '<' + tag + (parts.length ? ' ' + parts.join(' ') : '') + '>' +
+            (text.length > PICK_MAX_TEXT ? text.slice(0, PICK_MAX_TEXT) + '\\u2026' : text) + '</' + tag + '>';
+        }
+        function pickToken(el) {
+          const r = el.getBoundingClientRect();
+          const lines = [
+            'DOM Path: ' + pickSelector(el),
+            'Position: top=' + Math.round(r.top) + 'px, left=' + Math.round(r.left) +
+              'px, width=' + Math.round(r.width) + 'px, height=' + Math.round(r.height) + 'px',
+            'HTML Element: ' + pickHtmlElement(el)
+          ];
+          return PICK_TOKEN_OPEN + pickEscape(lines.join('\\n')) + PICK_TOKEN_CLOSE;
+        }
+        function pickStackAt(px, py) {
+          let list = [];
+          try { list = document.elementsFromPoint(px, py); } catch { list = []; }
+          const kept = [];
+          for (let i = 0; i < list.length; i += 1) {
+            if (list[i] && list[i].nodeType === 1) kept.push(list[i]);
+          }
+          let cur = kept.length ? kept[kept.length - 1] : null;
+          while (cur && cur.parentElement) {
+            cur = cur.parentElement;
+            if (kept.indexOf(cur) < 0) kept.push(cur);
+          }
+          return kept;
+        }
+        function rectOf(el) {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, width: r.width, height: r.height };
+        }
+        let st = window.__dshAbPick;
+        if (!st || typeof st !== 'object') {
+          st = { stack: [], current: null };
+          window.__dshAbPick = st;
+        }
+        if (action === 'hover') {
+          const list = pickStackAt(x, y);
+          if (!list.length) {
+            st.stack = [];
+            st.current = null;
+            return { type: 'pick_hover', rect: null };
+          }
+          st.stack = list;
+          st.current = list[0];
+          return {
+            type: 'pick_hover',
+            rect: rectOf(st.current),
+            vw: window.innerWidth || 0,
+            vh: window.innerHeight || 0,
+            tag: '<' + st.current.tagName.toLowerCase() + '>',
+            selector: pickSelector(st.current)
+          };
+        }
+        if (action === 'step') {
+          const hovered = st.current;
+          if (!hovered || !hovered.isConnected) return null;
+          const stack = Array.isArray(st.stack) ? st.stack : [];
+          const at = stack.indexOf(hovered);
+          let target = null;
+          if (at >= 0) {
+            const next = deltaY < 0 ? Math.min(at + 1, stack.length - 1) : Math.max(at - 1, 0);
+            target = stack[next] || null;
+          } else {
+            target = deltaY < 0 ? hovered.parentElement : hovered.firstElementChild;
+          }
+          if (!target || target.nodeType !== 1) return null;
+          st.current = target;
+          return {
+            type: 'pick_hover',
+            rect: rectOf(target),
+            vw: window.innerWidth || 0,
+            vh: window.innerHeight || 0,
+            tag: '<' + target.tagName.toLowerCase() + '>',
+            selector: pickSelector(target)
+          };
+        }
+        if (action === 'key') {
+          const hovered = st.current;
+          if (!hovered || !hovered.isConnected) return null;
+          let target = null;
+          if (key === 'ArrowUp') target = hovered.parentElement;
+          else if (key === 'ArrowDown') target = hovered.firstElementChild;
+          else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+            const parent = hovered.parentElement;
+            if (parent) {
+              const sibs = [];
+              for (let i = 0; i < parent.children.length; i += 1) sibs.push(parent.children[i]);
+              target = sibs[sibs.indexOf(hovered) + (key === 'ArrowRight' ? 1 : -1)] || null;
+            }
+          }
+          if (!target || target.nodeType !== 1) return null;
+          st.current = target;
+          return {
+            type: 'pick_hover',
+            rect: rectOf(target),
+            vw: window.innerWidth || 0,
+            vh: window.innerHeight || 0,
+            tag: '<' + target.tagName.toLowerCase() + '>',
+            selector: pickSelector(target)
+          };
+        }
+        if (action === 'click') {
+          let el = (st.current && st.current.isConnected) ? st.current : null;
+          if (!el) {
+            const list = pickStackAt(x, y);
+            if (list.length) {
+              st.stack = list;
+              el = list[0];
+              st.current = el;
+            }
+          }
+          if (!el || el.nodeType !== 1) return null;
+          return {
+            type: 'pick_result',
+            token: pickToken(el),
+            tag: '<' + el.tagName.toLowerCase() + '>',
+            rect: rectOf(el),
+            selector: pickSelector(el)
+          };
+        }
+        return null;
+      })()`).catch(() => null)
+    }
+
+    if (method === 'uiBlockCapture') {
+      const extractorSource = typeof params.extractorSource === 'string' ? params.extractorSource : ''
+      const opts = (params && params.opts && typeof params.opts === 'object') ? params.opts : {}
+      const needScreenshot = !params || params.needScreenshot !== false
+
+      await cdpSend(tabId, 'Runtime.enable', {}).catch(() => {})
+      await cdpSend(tabId, 'Runtime.addBinding', { name: '__dshRelayCaptureFetch' })
+
+      captureBindingHandlers.set(tabId, (rawPayload) => {
+        let req = null
+        try { req = JSON.parse(String(rawPayload || '')) } catch { return }
+        if (!req || !req.reqId) return
+        fetchResourceForCapture(req.url, req.maxBytes).then((res) => {
+          const expr = `(function(){ const fn = globalThis.__dshRelayCaptureResolve; if (typeof fn === 'function') fn(${JSON.stringify(req.reqId)}, ${JSON.stringify(res)}); })()`
+          cdpSend(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: false }).catch(() => {})
+        }).catch((err) => {
+          const fallback = { ok: false, error: String((err && err.message) || err) }
+          const expr = `(function(){ const fn = globalThis.__dshRelayCaptureResolve; if (typeof fn === 'function') fn(${JSON.stringify(req.reqId)}, ${JSON.stringify(fallback)}); })()`
+          cdpSend(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: false }).catch(() => {})
+        })
+      })
+
+      try {
+        const hasExtractor = await evalInTab(
+          tabId,
+          `Boolean(globalThis.dshPageCapture && typeof globalThis.dshPageCapture.extract === 'function')`
+        )
+        if (!hasExtractor) {
+          if (!extractorSource) {
+            throw new Error('extractorSource is required when dshPageCapture is not loaded')
+          }
+          await evalInTab(tabId, extractorSource)
+        }
+
+        const out = await evalInTab(tabId, `(async () => {
+          const opts = ${JSON.stringify(opts)};
+          const hadChrome = typeof globalThis.chrome !== 'undefined';
+          const origChrome = globalThis.chrome;
+          const hadRuntime = Boolean(origChrome && typeof origChrome.runtime !== 'undefined');
+          const origRuntime = origChrome && origChrome.runtime;
+          const hadSendMessage = Boolean(origRuntime && typeof origRuntime.sendMessage !== 'undefined');
+          const origSendMessage = origRuntime && origRuntime.sendMessage;
+          const pending = new Map();
+          let seq = 0;
+
+          globalThis.__dshRelayCaptureResolve = (reqId, res) => {
+            const entry = pending.get(reqId);
+            if (!entry) return;
+            pending.delete(reqId);
+            clearTimeout(entry.timer);
+            entry.resolve(res);
+          };
+
+          const shimmedSendMessage = function(msg, cb) {
+            if (msg && msg.type === 'dsh-capture-fetch') {
+              const reqId = 'cf_' + (++seq);
+              const p = new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                  pending.delete(reqId);
+                  resolve({ ok: false, error: 'bridge fetch timeout' });
+                }, 20000);
+                pending.set(reqId, { resolve, timer });
+                try {
+                  globalThis.__dshRelayCaptureFetch(JSON.stringify({
+                    reqId,
+                    url: String(msg.url || ''),
+                    maxBytes: Number(msg.maxBytes) || 0
+                  }));
+                } catch (e) {
+                  pending.delete(reqId);
+                  clearTimeout(timer);
+                  resolve({ ok: false, error: String((e && e.message) || e) });
+                }
+              });
+              if (typeof cb === 'function') {
+                p.then((r) => { try { cb(r); } catch {} });
+                return;
+              }
+              return p;
+            }
+            if (typeof origSendMessage === 'function') {
+              return origSendMessage.apply(origRuntime, arguments);
+            }
+            return undefined;
+          };
+
+          let createdChrome = false;
+          let createdRuntime = false;
+          try {
+            if (!globalThis.chrome) {
+              globalThis.chrome = {};
+              createdChrome = true;
+            }
+            if (!globalThis.chrome.runtime) {
+              globalThis.chrome.runtime = {};
+              createdRuntime = true;
+            }
+            globalThis.chrome.runtime.sendMessage = shimmedSendMessage;
+
+            if (!globalThis.dshPageCapture || typeof globalThis.dshPageCapture.extract !== 'function') {
+              throw new Error('dshPageCapture.extract unavailable');
+            }
+            return await globalThis.dshPageCapture.extract(document, opts);
+          } finally {
+            for (const entry of pending.values()) {
+              clearTimeout(entry.timer);
+              try { entry.resolve({ ok: false, error: 'capture finished' }); } catch {}
+            }
+            pending.clear();
+            try { delete globalThis.__dshRelayCaptureResolve; } catch {}
+            try {
+              if (createdChrome) {
+                if (!hadChrome) delete globalThis.chrome;
+                else globalThis.chrome = origChrome;
+              } else if (createdRuntime) {
+                if (!hadRuntime) delete globalThis.chrome.runtime;
+                else globalThis.chrome.runtime = origRuntime;
+              } else if (globalThis.chrome && globalThis.chrome.runtime) {
+                if (hadSendMessage) globalThis.chrome.runtime.sendMessage = origSendMessage;
+                else delete globalThis.chrome.runtime.sendMessage;
+              }
+            } catch {}
+          }
+        })()`)
+
+        let screenshotBase64 = ''
+        let screenshotError = ''
+        if (needScreenshot && out && out.report && out.report.screenshot) {
+          try {
+            const cap = await cdpSend(tabId, 'Page.captureScreenshot', { format: 'png' })
+            if (cap && cap.data) {
+              screenshotBase64 = cap.data
+            }
+          } catch (err) {
+            screenshotError = String((err && err.message) || err)
+          }
+        }
+
+        return {
+          ok: true,
+          files: (out && out.files) || [],
+          report: (out && out.report) || {},
+          screenshotBase64,
+          screenshotError
+        }
+      } finally {
+        captureBindingHandlers.delete(tabId)
+        await cdpSend(tabId, 'Runtime.removeBinding', { name: '__dshRelayCaptureFetch' }).catch(() => {})
+      }
     }
 
     throw new Error(`Unknown RPC method: ${method}`)

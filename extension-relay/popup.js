@@ -1,15 +1,9 @@
 const toggleBtn = document.getElementById('toggleBtn')
 const statusPill = document.getElementById('statusPill')
 const statusText = document.getElementById('statusText')
-const instIdEl = document.getElementById('instId')
-const curPortEl = document.getElementById('curPort')
-const countsEl = document.getElementById('counts')
 const errBox = document.getElementById('errBox')
 const instanceCard = document.getElementById('instanceCard')
-const instanceSelect = document.getElementById('instanceSelect')
-const rescanBtn = document.getElementById('rescanBtn')
-const detachBtn = document.getElementById('detachBtn')
-const openOptions = document.getElementById('openOptions')
+const instanceList = document.getElementById('instanceList')
 
 let currentEnabled = false
 let currentWindowId = null
@@ -28,37 +22,82 @@ async function getCurrentWindowId() {
 function render(st) {
   currentEnabled = !!st.enabled
   toggleBtn.classList.toggle('on', currentEnabled)
-  instIdEl.textContent = st.instanceId || '-'
-  curPortEl.textContent = st.wsConnected ? `127.0.0.1:${st.relayPort || 17380}` : '未连接'
-  countsEl.textContent = `${st.tabCount || 0} / ${st.attachedCount || 0}`
 
-  statusPill.className = 'pill' + (!currentEnabled ? '' : (st.wsConnected ? ' ok' : ' warn'))
-  statusText.textContent = !currentEnabled ? '已关闭' : (st.wsConnected ? '已连接' : '重连中…')
+  const hasErr = !!(st.lastError && currentEnabled && !st.wsConnected)
+  if (!currentEnabled) {
+    statusPill.className = 'pill'
+    statusText.textContent = '已关闭'
+  } else if (st.wsConnected) {
+    statusPill.className = 'pill ok'
+    statusText.textContent = '已连接'
+  } else if (hasErr) {
+    statusPill.className = 'pill err'
+    statusText.textContent = '异常'
+  } else {
+    statusPill.className = 'pill warn'
+    statusText.textContent = '连接中'
+  }
 
-  if (st.lastError && currentEnabled && !st.wsConnected) {
+  if (hasErr) {
     errBox.textContent = st.lastError
     errBox.style.display = 'block'
   } else {
     errBox.style.display = 'none'
   }
 
-  // Instance picker: only meaningful with >=2 online DSH instances. A single
-  // online instance connects automatically and the picker stays hidden.
+  // Always render the DSH instance card (0, 1, or multiple online instances).
+  // Never show "默认" / "跟随默认" in UI — backend handles default/fallback silently.
   const list = Array.isArray(st.dshInstances) ? st.dshInstances : []
-  if (list.length <= 1) {
-    instanceCard.style.display = 'none'
+  instanceCard.style.display = ''
+  instanceList.innerHTML = ''
+  if (list.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'inst-empty'
+    empty.textContent = '暂无在线 DSH 实例，等待自动连接…'
+    instanceList.appendChild(empty)
     return
   }
   const owners = new Map(st.windowOwners || [])
-  const currentOwner = owners.get(currentWindowId) || st.defaultDshInstanceId
-  instanceCard.style.display = ''
-  instanceSelect.innerHTML = ''
+  const explicitOwner = owners.get(currentWindowId)
+  const hasOnline = (id) => !!id && list.some((i) => i.dshInstanceId === id)
+  const currentOwner = hasOnline(explicitOwner)
+    ? explicitOwner
+    : (hasOnline(st.defaultDshInstanceId) ? st.defaultDshInstanceId : list[0].dshInstanceId)
+
   for (const inst of list) {
-    const opt = document.createElement('option')
-    opt.value = inst.dshInstanceId
-    opt.textContent = (inst.displayName || inst.dshInstanceId) + (inst.isDefault ? '（默认）' : '')
-    if (inst.dshInstanceId === currentOwner) opt.selected = true
-    instanceSelect.appendChild(opt)
+    const isSelected = inst.dshInstanceId === currentOwner
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'inst-item' + (isSelected ? ' selected' : '')
+    btn.setAttribute('role', 'radio')
+    btn.setAttribute('aria-checked', isSelected ? 'true' : 'false')
+    btn.dataset.dshInstanceId = inst.dshInstanceId
+
+    const left = document.createElement('span')
+    left.className = 'inst-left'
+    const dot = document.createElement('span')
+    dot.className = 'inst-dot'
+    const name = document.createElement('span')
+    name.className = 'inst-name'
+    name.textContent = inst.displayName || inst.dshInstanceId
+    left.appendChild(dot)
+    left.appendChild(name)
+    btn.appendChild(left)
+
+    if (isSelected) {
+      const badge = document.createElement('span')
+      badge.className = 'inst-badge'
+      badge.textContent = '✓ 当前'
+      btn.appendChild(badge)
+    }
+
+    btn.addEventListener('click', async () => {
+      if (inst.dshInstanceId === currentOwner && explicitOwner === inst.dshInstanceId) return
+      btn.disabled = true
+      await sendMsg({ type: 'select_instance', windowId: currentWindowId, dshInstanceId: inst.dshInstanceId })
+      await refresh()
+    })
+    instanceList.appendChild(btn)
   }
 }
 
@@ -74,23 +113,6 @@ toggleBtn.addEventListener('click', async () => {
   toggleBtn.disabled = false
   await refresh()
 })
-
-instanceSelect.addEventListener('change', async () => {
-  await sendMsg({ type: 'select_instance', windowId: currentWindowId, dshInstanceId: instanceSelect.value })
-  await refresh()
-})
-
-rescanBtn.addEventListener('click', async () => {
-  await sendMsg({ type: 'rescan' })
-  await refresh()
-})
-
-detachBtn.addEventListener('click', async () => {
-  await sendMsg({ type: 'detach_all' })
-  await refresh()
-})
-
-openOptions.addEventListener('click', () => { chrome.runtime.openOptionsPage() })
 
 refresh()
 setInterval(refresh, 1500)

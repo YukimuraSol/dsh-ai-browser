@@ -274,7 +274,95 @@ window.__ModuleLoader__.load({
     }
 
     function hasUiBlockHook() {
-      return typeof window !== 'undefined' && !!(window.__dshPageBlock && typeof window.__dshPageBlock.insertElementToken === 'function');
+      return typeof window !== 'undefined' && !!window.__dshPageBlock;
+    }
+
+    function findChatComposer() {
+      if (typeof document === 'undefined') return null;
+      var list = document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]');
+      var best = null;
+      var bestScore = -1;
+      for (var i = 0; i < list.length; i++) {
+        var el = list[i];
+        if (!el || el.disabled || el.readOnly) continue;
+        if (el.getAttribute('aria-hidden') === 'true') continue;
+        if (el.classList && el.classList.contains('dsh-ab-ime')) continue;
+        if (el.closest && el.closest('.dsh-ab-root')) continue;
+        var st = null;
+        try { st = window.getComputedStyle(el); } catch (e) {}
+        if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 16) continue;
+        var isRoleTextbox = el.getAttribute && el.getAttribute('role') === 'textbox';
+        var score = r.width + r.bottom * 0.5 + (isRoleTextbox ? 2000 : 0) + (document.activeElement === el ? 10000 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          best = el;
+        }
+      }
+      return best;
+    }
+
+    function insertElementTokenIntoComposer(token, tag) {
+      if (!token) return false;
+      if (typeof window !== 'undefined' && window.__dshPageBlock && typeof window.__dshPageBlock.insertElementToken === 'function') {
+        try {
+          window.__dshPageBlock.insertElementToken(token, tag || '<element>');
+          return true;
+        } catch (e) {}
+      }
+      var el = findChatComposer();
+      if (!el) return false;
+      try {
+        var isTa = (el.tagName && el.tagName.toUpperCase() === 'TEXTAREA') || (typeof el.value === 'string' && typeof el.setSelectionRange === 'function');
+        if (isTa) {
+          var cur = String(el.value || '');
+          var start = typeof el.selectionStart === 'number' ? el.selectionStart : cur.length;
+          var end = typeof el.selectionEnd === 'number' ? el.selectionEnd : cur.length;
+          var needLeadSpace = start > 0 && !/\s$/.test(cur.slice(0, start));
+          var insertStr = (needLeadSpace ? ' ' : '') + String(token) + ' ';
+          var nextVal = cur.slice(0, start) + insertStr + cur.slice(end);
+          var setter = window.HTMLTextAreaElement && Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+          if (setter && typeof setter.set === 'function') {
+            setter.set.call(el, nextVal);
+          } else {
+            el.value = nextVal;
+          }
+          el.focus();
+          var nextPos = start + insertStr.length;
+          if (typeof el.setSelectionRange === 'function') {
+            el.setSelectionRange(nextPos, nextPos);
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        }
+        // contenteditable composer (e.g. DSH TipTap/ProseMirror div[contenteditable="true"])
+        el.focus();
+        var curText = String(el.textContent || '');
+        var needSpace = curText.length > 0 && !/\s$/.test(curText);
+        var ceInsert = (needSpace ? ' ' : '') + String(token) + ' ';
+        if (typeof window.getSelection === 'function' && typeof document.createRange === 'function') {
+          var sel = window.getSelection();
+          if (sel && (!sel.rangeCount || !el.contains(sel.anchorNode))) {
+            var range = document.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+        var okExec = false;
+        if (typeof document.execCommand === 'function') {
+          try { okExec = !!document.execCommand('insertText', false, ceInsert); } catch (e) {}
+        }
+        if (!okExec) {
+          el.textContent = curText + ceInsert;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
     }
 
     function BrowserIcon(size) {
@@ -674,13 +762,11 @@ window.__ModuleLoader__.load({
               });
             } else if (msg.type === 'pick_hover') {
               if (pickModeRef.current) {
-                setPickRect(msg.rect || null);
+                setPickRect(msg.rect ? Object.assign({}, msg.rect, { vw: Number(msg.vw) || 0, vh: Number(msg.vh) || 0 }) : null);
               }
             } else if (msg.type === 'pick_result') {
               if (msg.token && hasUiBlockHook()) {
-                try {
-                  window.__dshPageBlock.insertElementToken(msg.token, msg.tag || '<element>');
-                } catch (e) {}
+                insertElementTokenIntoComposer(msg.token, msg.tag || '<element>');
               }
             } else if (msg.type === 'error') {
               var errText = String(msg.message || 'error');
@@ -1387,8 +1473,8 @@ window.__ModuleLoader__.load({
             }),
             (function () {
               if (!pickMode || !pickRect || pickRect.width <= 0 || pickRect.height <= 0) return null;
-              var vw = (st.viewport && st.viewport.width) || 1280;
-              var vh = (st.viewport && st.viewport.height) || 800;
+              var vw = (pickRect.vw > 0 ? pickRect.vw : ((st.viewport && st.viewport.width) || 1280));
+              var vh = (pickRect.vh > 0 ? pickRect.vh : ((st.viewport && st.viewport.height) || 800));
               var x1 = Math.max(0, Math.min(vw, pickRect.left));
               var y1 = Math.max(0, Math.min(vh, pickRect.top));
               var x2 = Math.max(0, Math.min(vw, pickRect.left + pickRect.width));

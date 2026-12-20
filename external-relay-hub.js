@@ -56,7 +56,8 @@ export class ExternalRelayHub {
       tabVisibility: [],
       tabUrlChanged: [],
       tabClosed: [],
-      frame: []
+      frame: [],
+      aiCursor: []
     }
     this._hbTimer = null
   }
@@ -295,6 +296,26 @@ export class ExternalRelayHub {
           pageId,
           data: String(msg.data),
           meta
+        })
+        return
+      }
+
+      if (msg.type === 'ai-cursor') {
+        const tabId = Number(msg.tabId)
+        if (!Number.isInteger(tabId)) return
+        const x = Number(msg.x)
+        const y = Number(msg.y)
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return
+        const pageId = makeExternalPageId(conn.instanceId, tabId)
+        this._emit('aiCursor', pageId, {
+          instanceId: conn.instanceId,
+          tabId,
+          pageId,
+          x,
+          y,
+          action: String(msg.action || ''),
+          label: String(msg.label || ''),
+          ripple: !!msg.ripple
         })
         return
       }

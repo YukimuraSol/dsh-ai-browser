@@ -71,10 +71,12 @@ function findExtractorPath(dshHome) {
   return null
 }
 
-async function postJson(url, body) {
+async function postJson(url, body, cookie) {
+  const headers = { 'content-type': 'application/json' }
+  if (cookie) headers.cookie = cookie
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers,
     body: JSON.stringify(body),
     cache: 'no-store'
   })
@@ -84,10 +86,12 @@ async function postJson(url, body) {
 }
 
 export class UiBlockCaptureBridge {
-  constructor({ manager, getPort, dshHome }) {
+  constructor({ manager, getPort, getAuthUrl, dshHome }) {
     this.manager = manager
     this.getPort = getPort
+    this.getAuthUrl = typeof getAuthUrl === 'function' ? getAuthUrl : null
     this.dshHome = dshHome
+    this.sessionCookie = ''
     this.disposed = false
     this.timer = null
     this.busy = false
@@ -152,7 +156,7 @@ export class UiBlockCaptureBridge {
   }
 
   async _collectAliveTabs() {
-    const alive = this.manager.listAliveTabs()
+    const alive = typeof this.manager.listAliveTabs === 'function' ? this.manager.listAliveTabs() : []
     const rows = []
     for (const item of alive) {
       const tabId = this._tabIdFor(item.sessionId, item.pageId)
@@ -170,6 +174,37 @@ export class UiBlockCaptureBridge {
       }
       if (!c.ok) row.reason = c.reason
       rows.push(row)
+    }
+
+    // Also include online real-browser tabs owned by this DSH instance (no foreground focus stealing)
+    const hub = this.manager && this.manager.relayHub
+    if (hub && typeof hub.listExternalBrowsers === 'function') {
+      const browsers = hub.listExternalBrowsers()
+      for (const browser of browsers) {
+        if (!browser || !browser.connected || !Array.isArray(browser.tabs)) continue
+        for (const tab of browser.tabs) {
+          if (!tab || !tab.pageId) continue
+          const tabId = this._tabIdFor('external', tab.pageId)
+          const url = String(tab.url || '')
+          const c = capturable(url)
+          const row = {
+            tabId,
+            url,
+            title: String(tab.title || ''),
+            focused: tab.visibility === 'VISIBLE',
+            capturable: c.ok,
+            _item: {
+              source: 'external',
+              pageId: tab.pageId,
+              instanceId: tab.instanceId || browser.instanceId,
+              visibility: tab.visibility || 'BG_TAB',
+              extTabId: tab.tabId
+            }
+          }
+          if (!c.ok) row.reason = c.reason
+          rows.push(row)
+        }
+      }
     }
     return rows
   }
@@ -224,14 +259,105 @@ export class UiBlockCaptureBridge {
     })
   }
 
+  async _refreshSessionCookie(baseUrl) {
+    if (!this.getAuthUrl) return ''
+    try {
+      const authUrl = this.getAuthUrl(baseUrl)
+      if (!authUrl || authUrl === baseUrl) return ''
+      const res = await fetch(authUrl, { method: 'GET', redirect: 'manual', cache: 'no-store' })
+      const setCookies = typeof res.headers.getSetCookie === 'function'
+        ? res.headers.getSetCookie()
+        : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : [])
+      const pairs = setCookies
+        .map((c) => String(c || '').split(';')[0].trim())
+        .filter(Boolean)
+      if (pairs.length > 0) {
+        this.sessionCookie = pairs.join('; ')
+        return this.sessionCookie
+      }
+    } catch {}
+    return ''
+  }
+
+  async _postAuthed(baseUrl, path, body) {
+    let res = await postJson(baseUrl + path, body, this.sessionCookie)
+    if (res.status === 401 && this.getAuthUrl) {
+      this.sessionCookie = ''
+      const cookie = await this._refreshSessionCookie(baseUrl)
+      if (cookie) {
+        res = await postJson(baseUrl + path, body, cookie)
+      }
+    }
+    return res
+  }
+
   async _sendResult(baseUrl, taskId, payload) {
     try {
-      await postJson(baseUrl + '/ui-blocks/agent/result', {
+      await this._postAuthed(baseUrl, '/ui-blocks/agent/result', {
         instance: INSTANCE_NAME,
         taskId,
         ...payload
       })
     } catch {}
+  }
+
+  async _runExternalTask(baseUrl, taskId, task, target) {
+    const item = target._item
+    const hub = this.manager && this.manager.relayHub
+    const live = hub && typeof hub.getTab === 'function' ? hub.getTab(item.pageId) : null
+    const online = hub && typeof hub.isInstanceConnected === 'function' ? hub.isInstanceConnected(item.instanceId) : Boolean(live)
+    if (!hub || !live || !online) {
+      return this._sendResult(baseUrl, taskId, { ok: false, error: '目标真实浏览器标签页已关闭或扩展已断开' })
+    }
+    if (!target.capturable) {
+      return this._sendResult(baseUrl, taskId, { ok: false, error: '该页抓不了：' + (target.reason || '不支持') })
+    }
+
+    let res
+    try {
+      const extractorSource = await this._loadExtractorSource()
+      const opts = { origin: target.url, title: target.title }
+      if (task.includes) opts.includes = String(task.includes)
+      if (task.maxBytes) opts.maxBytes = Number(task.maxBytes)
+
+      res = await hub.rpc(item.pageId, 'uiBlockCapture', {
+        extractorSource,
+        opts,
+        needScreenshot: true
+      }, 120000)
+
+      if (!res || !Array.isArray(res.files)) {
+        throw new Error('真实浏览器抽取函数没有返回 files')
+      }
+    } catch (e) {
+      return this._sendResult(baseUrl, taskId, { ok: false, error: '抓取失败：' + String((e && e.message) || e) })
+    }
+
+    const out = {
+      files: res.files,
+      report: res.report && typeof res.report === 'object' ? res.report : {}
+    }
+    if (live.visibility !== 'VISIBLE') {
+      out.report.hiddenTab = true
+    }
+
+    // Reference viewport screenshot (best-effort, non-fatal, identical shape to built-in)
+    if (out.report && out.report.screenshot) {
+      if (res.screenshotBase64) {
+        const shotPath = out.report.screenshot.path || 'reference/viewport.png'
+        const b64 = String(res.screenshotBase64)
+        const bytes = Buffer.from(b64, 'base64').length
+        out.files.push({ path: shotPath, content: b64, base64: true, bytes })
+        out.report.screenshot.bytes = bytes
+        out.report.screenshot.mime = 'image/png'
+        if (Array.isArray(out.report.files)) out.report.files.push({ path: shotPath, bytes })
+        out.report.bytes = Number(out.report.bytes || 0) + bytes
+      } else if (res.screenshotError) {
+        out.report.screenshot.error = String(res.screenshotError)
+      }
+    }
+
+    return this._sendResult(baseUrl, taskId, { ok: true, files: out.files, report: out.report })
   }
 
   async _runTask(baseUrl, task, aliveRows) {
@@ -241,6 +367,9 @@ export class UiBlockCaptureBridge {
       return this._sendResult(baseUrl, taskId, { ok: false, error: '任务缺 tabId' })
     }
     const target = aliveRows.find((r) => r.tabId === tabId)
+    if (target && target._item && target._item.source === 'external') {
+      return this._runExternalTask(baseUrl, taskId, task, target)
+    }
     if (!target || !target._item || !target._item.page || target._item.page.isClosed()) {
       return this._sendResult(baseUrl, taskId, { ok: false, error: '目标标签页已关闭或已休眠（未在前台且会话未活跃）' })
     }
@@ -365,7 +494,7 @@ export class UiBlockCaptureBridge {
         : { instance: INSTANCE_NAME, tabsTag: tag }
 
       const baseUrl = `http://127.0.0.1:${port}`
-      const res = await postJson(baseUrl + '/ui-blocks/agent/poll', body)
+      const res = await this._postAuthed(baseUrl, '/ui-blocks/agent/poll', body)
       if (res.status === 404) {
         // dsh-ui-block is not installed or agent hub disabled; back off quietly
         this.backoffUntil = Date.now() + DISABLED_RETRY_MS
@@ -383,6 +512,9 @@ export class UiBlockCaptureBridge {
           this.lastTaskId = res.json.task.id || null
           await this._runTask(baseUrl, res.json.task, aliveRows)
         }
+      } else {
+        this.lastError = 'HTTP ' + res.status
+        this.backoffUntil = Date.now() + 5000
       }
     } catch (err) {
       this.lastError = String((err && err.message) || err)

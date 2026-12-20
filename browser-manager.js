@@ -556,11 +556,14 @@ export class BrowserManager {
     const sid = String(sessionId || '__default__')
     const s = this._getSession(sid)
     const ts = pageId ? this._getTabState(s, pageId) : this._getDisplayTabState(s)
-    if (!ts) return
+    if (!ts) {
+      if (opts.notifyUi && pageId) this.notifyCloseTab(sid, pageId)
+      return
+    }
     ts.sidebarOpen = false
     if (opts.forceClose || ts.clients.size === 0) {
-      // Explicit tab close (x button): destroy tabState & page immediately so it won't resurrect later
-      await this._closeTabState(s, ts, false, { fromUser: true })
+      // Explicit tab close (x button or placeholder close_tab button): destroy tabState & page immediately
+      await this._closeTabState(s, ts, !!opts.notifyUi, { fromUser: true })
     } else {
       this._scheduleSuspendCheck(s, ts)
     }
@@ -640,7 +643,7 @@ export class BrowserManager {
     const s = this._getSession(sessionId)
     if (!s.agentRunning || s.aiBusy) return
     const ts = this._getAiControlledTabState(s)
-    if (!this._isPageAlive(ts)) return
+    if (!ts || (ts.source !== 'external' && !this._isPageAlive(ts))) return
     const elapsed = Date.now() - s._lastPointerAt
     if (elapsed < 650) {
       if (!s._thinkingTimer) {
@@ -651,7 +654,10 @@ export class BrowserManager {
       }
       return
     }
-    const x = s.aiCursor.x || Math.round(this.viewport.width / 2)
+    const vpW = (ts.source === 'external' && !ts.extAvailable && ts.extPlaceholderLayout && ts.extPlaceholderLayout.width)
+      ? ts.extPlaceholderLayout.width
+      : (ts.source === 'external' && ts.extViewport && ts.extViewport.width ? ts.extViewport.width : this.viewport.width)
+    const x = s.aiCursor.x || Math.round(vpW / 2)
     const y = s.aiCursor.y || 90
     s.aiCursor = { visible: true, x, y, label: 'Thinking...', mode: 'thinking', at: Date.now() }
     this._broadcastTab(ts, { type: 'cursor', pageId: ts.pageId, visible: true, x, y, label: 'Thinking...', mode: 'thinking', ripple: false })
@@ -1936,7 +1942,7 @@ export class BrowserManager {
         ? explicitExtTs
         : (!opts.pageId && controlledTs && controlledTs.source === 'external' ? controlledTs : null)
       if (targetExtTs) {
-        return this._externalNavigate(s, targetExtTs, url)
+        return this._externalNavigate(s, targetExtTs, url, { fromUi: !!opts.fromUi })
       }
       if (opts.viewport) {
         if (typeof opts.viewport === 'string') {
@@ -2829,7 +2835,13 @@ export class BrowserManager {
           // Iron rule: stream ONLY when connected && sidebar watching && visibility === VISIBLE
           if (!ts.extAvailable || ts.extVisibility !== 'VISIBLE' || !this._hasVisibleClient(ts)) continue
           if (ev.meta && ev.meta.width > 0 && ev.meta.height > 0) {
-            ts.extViewport = { width: ev.meta.width, height: ev.meta.height }
+            const nextW = Math.round(Number(ev.meta.width))
+            const nextH = Math.round(Number(ev.meta.height))
+            const prevVp = ts.extViewport
+            if (!prevVp || prevVp.width !== nextW || prevVp.height !== nextH) {
+              ts.extViewport = { width: nextW, height: nextH }
+              this.broadcastTabState(s, ts)
+            }
           }
           ts.lastFrame = { data: ev.data, buf, meta: ev.meta }
           for (const c of ts.clients) {
@@ -2839,6 +2851,17 @@ export class BrowserManager {
               else c.send({ type: 'frame', data: ev.data, meta: ev.meta })
             } catch {}
           }
+        }
+      }),
+
+      hub.on('aiCursor', (pageId, ev) => {
+        if (!ev || !Number.isFinite(Number(ev.x)) || !Number.isFinite(Number(ev.y))) return
+        for (const s of this.sessions.values()) {
+          if (!s.agentRunning || s.aiControlledPageId !== pageId) continue
+          const ts = this._getTabState(s, pageId)
+          if (!ts || ts.source !== 'external') continue
+          ts._extActRealtimeCursorCount = (ts._extActRealtimeCursorCount || 0) + 1
+          this.emitCursor(s.id, Number(ev.x), Number(ev.y), ev.label || 'browser_act', !!ev.ripple, false, 'pointer').catch(() => {})
         }
       })
     )
@@ -3040,11 +3063,15 @@ export class BrowserManager {
     }
   }
 
-  async _externalNavigate(s, ts, url) {
+  async _externalNavigate(s, ts, url, opts = {}) {
     const check = this._checkExternalActionable(s, ts, { consumeOnFail: true })
     if (!check.ok) return check
     const targetUrl = String(url || '').trim()
     if (!targetUrl) throw new Error('url is required')
+    if (!opts.fromUi) {
+      const vpW = (ts.extViewport && ts.extViewport.width) || 1280
+      await this.emitCursor(s.id, vpW * 0.5, 42, `browser_open · ${targetUrl.slice(0, 24)}`, false, true, 'pointer')
+    }
     const res = await this.relayHub.rpc(ts.pageId, 'navigate', { url: targetUrl })
     if (res && res.url) ts.savedUrl = res.url
     if (res && res.title) ts.lastTitle = res.title
@@ -3191,6 +3218,8 @@ export class BrowserManager {
     if (!check.ok) {
       return this._buildExternalPlaceholderSnapshot(ts, check)
     }
+    const vp = ts.extViewport || { width: 1280, height: 800 }
+    await this.emitCursor(s.id, vp.width * 0.5, vp.height * 0.5, 'browser_snapshot · 读取页面', false, false, 'pointer')
     const data = await this.relayHub.rpc(ts.pageId, 'snapshot', {
       maxItems: clampInt(opts.maxItems, 10, 300, 120),
       selector: opts.selector ? String(opts.selector).trim() : '',
@@ -3314,7 +3343,21 @@ export class BrowserManager {
       })
       return { ...step, files: resolvedPaths }
     })
+    ts._extActRealtimeCursorCount = 0
     const res = await this.relayHub.rpc(ts.pageId, 'act', { steps: normalizedSteps }, 60000)
+    if (!(ts._extActRealtimeCursorCount > 0) && res && Array.isArray(res.results)) {
+      const actionLabels = { click: '点击', hover: '悬停', fill: '输入', scroll: '滚动' }
+      for (let i = 0; i < res.results.length; i++) {
+        const r = res.results[i]
+        if (!r || !Number.isFinite(Number(r.x)) || !Number.isFinite(Number(r.y))) continue
+        const step = remainingSteps[i] || {}
+        const actName = actionLabels[r.action] || String(r.action || '操作')
+        const hint = String(step.text || step.selector || r.matched || '').trim().slice(0, 18)
+        const label = hint ? `browser_act · ${actName} ${hint}` : `browser_act · ${actName}`
+        const isClick = r.action === 'click'
+        await this.emitCursor(s.id, Number(r.x), Number(r.y), label, isClick, false, 'pointer')
+      }
+    }
     if (res && res.url) ts.savedUrl = res.url
     if (res && res.title) ts.lastTitle = res.title
     this.broadcastTabState(s, ts)
