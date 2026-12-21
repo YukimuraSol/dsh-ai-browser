@@ -2442,6 +2442,7 @@ window.__ModuleLoader__.load({
         var bsRef = { svc: null };
         var flushRef = { fn: null };
         var activeSidRef = { fn: null };
+        var bindSrRef = { fn: null };
         attachExtensionSettings(ctx);
         // 2026-12-16: 整页刷新 / 跳转离开 DSH 页面时，浏览器会卸载页面里已打开的侧栏标签页，
         // 卸载走的也是 onClose；那不该被当成「用户点了 ×」，否则每次刷新都会销毁接管页并
@@ -2569,6 +2570,9 @@ window.__ModuleLoader__.load({
               });
             }, 'dsh-ai-browser: register native external browser tab title');
             resourceTypeReady = true;
+            if (srRef.sr && typeof bindSrRef.fn === 'function') {
+              bindSrRef.fn(srRef.sr);
+            }
             if (typeof flushRef.fn === 'function') {
               var readySid = typeof activeSidRef.fn === 'function' ? activeSidRef.fn() : '';
               if (readySid) flushRef.fn(readySid);
@@ -2580,6 +2584,9 @@ window.__ModuleLoader__.load({
         if (!resourceTypeReady && typeof ctx.inject === 'function') {
           ctx.inject(['sidebarRightTabs', 'sidebarRight', 'slots'], function (subCtx) {
             registerNativeResource(subCtx);
+            if (srRef.sr && typeof bindSrRef.fn === 'function') {
+              bindSrRef.fn(srRef.sr);
+            }
             if (typeof flushRef.fn === 'function') {
               var injSid = typeof activeSidRef.fn === 'function' ? activeSidRef.fn() : '';
               if (injSid) flushRef.fn(injSid);
@@ -2607,11 +2614,24 @@ window.__ModuleLoader__.load({
           var disposed = false;
           var ws = null;
           var timer = 0;
+          var pingTimer = 0;
+          var pongTimer = 0;
+          var expandPollTimer = 0;
           var retryMs = 1000;
           var pendingActions = [];
+          var boundSr = null;
+          var unsubMounted = null;
+          var unsubOpenTabs = null;
+          var trackedSid = '';
+          var trackedExpanded = null;
+          var autoOpenGraceUntil = 0;
 
           function currentActiveSessionId() {
             var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+            if (sr && sr.mounted && typeof sr.mounted.getSnapshot === 'function') {
+              var mSid = sr.mounted.getSnapshot();
+              if (mSid) return String(mSid);
+            }
             if (sr && sr.onScreen && typeof sr.onScreen.getSnapshot === 'function') {
               var onScr = sr.onScreen.getSnapshot();
               if (onScr) return String(onScr);
@@ -2651,8 +2671,10 @@ window.__ModuleLoader__.load({
                 if (act.type === 'auto-open' || act.type === 'focus-tab') {
                   if (resourceTypeReady && sr && typeof sr.openResourceIn === 'function') {
                     sr.openResourceIn(act.sessionId, addr, { revealIfOpened: true });
+                    if (act.type === 'auto-open' && String(act.sessionId) === trackedSid) trackedExpanded = true;
                   } else if (resourceTypeReady && sr && typeof sr.openResource === 'function') {
                     sr.openResource(addr, { revealIfOpened: true });
+                    if (act.type === 'auto-open' && String(act.sessionId) === trackedSid) trackedExpanded = true;
                   } else {
                     var svc = bsRef.svc || (typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null);
                     if (svc && typeof svc.openTab === 'function') {
@@ -2690,30 +2712,143 @@ window.__ModuleLoader__.load({
             try { ws.send(JSON.stringify({ type: 'control-session', sessionId: String(sid) })); } catch (e) {}
           }
 
+          function sendSidebarVisibility(sid, open) {
+            if (!sid || !ws || ws.readyState !== 1) return;
+            try { ws.send(JSON.stringify({ type: 'sidebar-visibility', sessionId: String(sid), open: !!open })); } catch (e) {}
+          }
+
+          function checkSidebarExpandedTransition() {
+            if (disposed) return;
+            var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+            var curSid = currentActiveSessionId();
+            if (!sr || typeof sr.isExpanded !== 'function' || !curSid) return;
+            var exp = false;
+            try { exp = !!sr.isExpanded(); } catch (e) { return; }
+            if (curSid !== trackedSid) {
+              trackedSid = curSid;
+              trackedExpanded = exp;
+              return;
+            }
+            if (trackedExpanded === null) {
+              trackedExpanded = exp;
+              return;
+            }
+            if (exp !== trackedExpanded) {
+              if (!exp && Date.now() < autoOpenGraceUntil) return;
+              trackedExpanded = exp;
+              sendSidebarVisibility(curSid, exp);
+            }
+          }
+
+          function bindSidebarRight(sr) {
+            if (!sr || sr === boundSr) return;
+            if (typeof unsubMounted === 'function') { try { unsubMounted(); } catch (e) {} unsubMounted = null; }
+            if (typeof unsubOpenTabs === 'function') { try { unsubOpenTabs(); } catch (e) {} unsubOpenTabs = null; }
+            boundSr = sr;
+            var onMountedChange = function () {
+              var curSid = currentActiveSessionId();
+              if (curSid) {
+                trackedSid = curSid;
+                try { trackedExpanded = typeof sr.isExpanded === 'function' ? !!sr.isExpanded() : null; } catch (e) { trackedExpanded = null; }
+                sendControlSession(curSid);
+                flushForSession(curSid);
+              }
+            };
+            var mountedSig = (sr.mounted && typeof sr.mounted.subscribe === 'function')
+              ? sr.mounted
+              : (sr.onScreen && typeof sr.onScreen.subscribe === 'function' ? sr.onScreen : null);
+            if (mountedSig) {
+              unsubMounted = mountedSig.subscribe(onMountedChange);
+            }
+            if (sr.openTabs && typeof sr.openTabs.subscribe === 'function') {
+              unsubOpenTabs = sr.openTabs.subscribe(function () {
+                checkSidebarExpandedTransition();
+              });
+            }
+            onMountedChange();
+          }
+          bindSrRef.fn = bindSidebarRight;
+
           var sr0 = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
-          var unsubOnScreen = sr0 && sr0.onScreen && typeof sr0.onScreen.subscribe === 'function'
-            ? sr0.onScreen.subscribe(function () {
-                var curSid = currentActiveSessionId();
-                if (curSid) {
-                  sendControlSession(curSid);
-                  flushForSession(curSid);
-                }
-              })
-            : null;
+          if (sr0) bindSidebarRight(sr0);
+
+          function clearHeartbeat() {
+            if (pingTimer) { clearInterval(pingTimer); pingTimer = 0; }
+            if (pongTimer) { clearTimeout(pongTimer); pongTimer = 0; }
+          }
+
+          function sendPing(timeoutMs) {
+            if (disposed || !ws || ws.readyState !== 1) return;
+            if (pongTimer) return;
+            try { ws.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (e) {
+              try { ws.close(); } catch (e2) {}
+              return;
+            }
+            pongTimer = setTimeout(function () {
+              pongTimer = 0;
+              if (ws && ws.readyState === 1) {
+                try { ws.close(); } catch (e) {}
+              }
+            }, timeoutMs || 6000);
+          }
+
+          function ensureCtrlAliveAndSync() {
+            if (disposed) return;
+            if (!ws || ws.readyState === 2 || ws.readyState === 3) {
+              clearTimeout(timer);
+              retryMs = 1000;
+              connectCtrl();
+              return;
+            }
+            if (ws.readyState === 1) {
+              sendPing(5000);
+              var curSid = currentActiveSessionId();
+              if (curSid) {
+                sendControlSession(curSid);
+                flushForSession(curSid);
+              }
+            }
+          }
+
+          var onVisChange = function () {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+              ensureCtrlAliveAndSync();
+            }
+          };
+          var onOnline = function () {
+            ensureCtrlAliveAndSync();
+          };
+          if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisChange);
+          if (typeof window !== 'undefined') window.addEventListener('online', onOnline);
+          expandPollTimer = setInterval(function () {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            checkSidebarExpandedTransition();
+          }, 1200);
 
           function connectCtrl() {
             if (disposed) return;
+            clearHeartbeat();
             ws = new WebSocket(buildWsUrl({ role: 'control' }));
             ctrlWsRef.ws = ws;
             ws.onopen = function () {
               retryMs = 1000;
               var curSid = currentActiveSessionId();
-              if (curSid) sendControlSession(curSid);
+              if (curSid) {
+                sendControlSession(curSid);
+                flushForSession(curSid);
+              }
+              clearHeartbeat();
+              pingTimer = setInterval(function () { sendPing(6000); }, 20000);
             };
             ws.onmessage = function (ev) {
               var msg;
               try { msg = JSON.parse(ev.data); } catch (e) { return; }
-              if (!msg || !msg.sessionId) return;
+              if (!msg) return;
+              if (msg.type === 'pong') {
+                if (pongTimer) { clearTimeout(pongTimer); pongTimer = 0; }
+                return;
+              }
+              if (!msg.sessionId) return;
               if (msg.type === 'sync-tabs') {
                 try {
                   var srSync = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
@@ -2728,20 +2863,25 @@ window.__ModuleLoader__.load({
                     if (!row || String(row.sessionId || '') !== String(msg.sessionId)) continue;
                     var parsedRow = parseResourceAddress(row.contentId);
                     if (!parsedRow || !parsedRow.pageId || parsedRow.pageId === 'guide' || parsedRow.pageId === 'external') continue;
-                    if (!validSet[parsedRow.pageId] && typeof srSync.close === 'function') {
-                      srSync.close(row.tabId);
+                    if (!validSet[parsedRow.pageId]) {
+                      if (typeof srSync.closeIn === 'function') srSync.closeIn(msg.sessionId, row.tabId);
+                      else if (typeof srSync.close === 'function') srSync.close(row.tabId);
                     }
                   }
                 } catch (e) {}
                 return;
               }
               if (msg.type === 'auto-open' || msg.type === 'focus-tab' || msg.type === 'close-tab') {
+                if (msg.type === 'auto-open' && String(msg.sessionId) === trackedSid) {
+                  autoOpenGraceUntil = Date.now() + 1000;
+                }
                 var act = { type: msg.type, sessionId: String(msg.sessionId), pageId: String(msg.pageId || '') };
                 pendingActions.push(act);
                 runAction(act, 0);
               }
             };
             ws.onclose = function () {
+              clearHeartbeat();
               if (!disposed) {
                 timer = setTimeout(connectCtrl, retryMs);
                 retryMs = Math.min(retryMs * 1.6, 8000);
@@ -2752,7 +2892,12 @@ window.__ModuleLoader__.load({
           return function () {
             disposed = true;
             clearTimeout(timer);
-            if (typeof unsubOnScreen === 'function') { try { unsubOnScreen(); } catch (e) {} }
+            clearHeartbeat();
+            if (expandPollTimer) { clearInterval(expandPollTimer); expandPollTimer = 0; }
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisChange);
+            if (typeof window !== 'undefined') window.removeEventListener('online', onOnline);
+            if (typeof unsubMounted === 'function') { try { unsubMounted(); } catch (e) {} }
+            if (typeof unsubOpenTabs === 'function') { try { unsubOpenTabs(); } catch (e) {} }
             if (ws) { try { ws.close(); } catch (e) {} }
           };
         }, 'dsh-ai-browser: control auto-open socket');

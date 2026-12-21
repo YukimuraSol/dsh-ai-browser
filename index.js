@@ -482,11 +482,20 @@ export function apply(ctx, config = {}) {
           ws.on('message', (raw) => {
             let msg
             try { msg = JSON.parse(String(raw)) } catch { return }
-            if (!msg || !msg.sessionId) return
+            if (!msg) return
+            if (msg.type === 'ping') {
+              client.send({ type: 'pong', ts: Date.now() })
+              return
+            }
+            if (!msg.sessionId) return
             if (msg.type === 'sidebar-closed') {
               manager.setSidebarClosed(msg.sessionId, msg.pageId || null, { forceClose: true, notifyUi: true }).catch(() => {})
             } else if (msg.type === 'sidebar-visibility') {
               manager.setSessionSidebarDefaultOpen(msg.sessionId, !!msg.open)
+              if (msg.open) {
+                client.sessionId = String(msg.sessionId)
+                manager.replaySessionToControlClient(client, client.sessionId)
+              }
             } else if (msg.type === 'control-session') {
               client.sessionId = String(msg.sessionId)
               manager.replaySessionToControlClient(client, client.sessionId)
