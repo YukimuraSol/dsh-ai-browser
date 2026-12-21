@@ -2707,9 +2707,15 @@ window.__ModuleLoader__.load({
           }
           flushRef.fn = flushForSession;
 
+          function isSidebarExpandedNow() {
+            var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+            if (!sr || typeof sr.isExpanded !== 'function') return false;
+            try { return !!sr.isExpanded(); } catch (e) { return false; }
+          }
+
           function sendControlSession(sid) {
             if (!sid || !ws || ws.readyState !== 1) return;
-            try { ws.send(JSON.stringify({ type: 'control-session', sessionId: String(sid) })); } catch (e) {}
+            try { ws.send(JSON.stringify({ type: 'control-session', sessionId: String(sid), expanded: isSidebarExpandedNow() })); } catch (e) {}
           }
 
           function sendSidebarVisibility(sid, open) {

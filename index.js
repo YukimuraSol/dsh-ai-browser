@@ -494,11 +494,11 @@ export function apply(ctx, config = {}) {
               manager.setSessionSidebarDefaultOpen(msg.sessionId, !!msg.open)
               if (msg.open) {
                 client.sessionId = String(msg.sessionId)
-                manager.replaySessionToControlClient(client, client.sessionId)
+                manager.replaySessionToControlClient(client, client.sessionId, { forceReplay: true })
               }
             } else if (msg.type === 'control-session') {
               client.sessionId = String(msg.sessionId)
-              manager.replaySessionToControlClient(client, client.sessionId)
+              manager.replaySessionToControlClient(client, client.sessionId, { forceReplay: !!msg.expanded })
             }
           })
           ws.on('close', () => {

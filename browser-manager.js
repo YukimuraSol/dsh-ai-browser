@@ -518,7 +518,7 @@ export class BrowserManager {
     s.sidebarDefaultOpen = !!open
   }
 
-  replaySessionToControlClient(client, sessionId) {
+  replaySessionToControlClient(client, sessionId, opts = {}) {
     const sid = String(sessionId || '')
     if (!sid || sid === '__default__' || !client) return
     const s = this.sessions.get(sid)
@@ -526,7 +526,8 @@ export class BrowserManager {
     try {
       client.send({ type: 'sync-tabs', sessionId: sid, pageIds: openTabs.map((t) => t.pageId) })
     } catch {}
-    if (!s || s.sidebarDefaultOpen !== true) return
+    if (!s) return
+    if (s.sidebarDefaultOpen !== true && !opts.forceReplay) return
     if (openTabs.length === 0) return
     const focusTs = (s.aiControlledPageId ? openTabs.find((t) => t.pageId === s.aiControlledPageId) : null) || openTabs[openTabs.length - 1]
     for (const ts of openTabs) {
@@ -766,7 +767,10 @@ export class BrowserManager {
     }
     client.pageId = ts.pageId
     ts.clients.add(client)
-    if (client.visible) ts.sidebarOpen = true
+    if (client.visible) {
+      ts.sidebarOpen = true
+      if (s.sidebarDefaultOpen === undefined) s.sidebarDefaultOpen = true
+    }
     this._scheduleSuspendCheck(s, ts)
     this._scheduleSidebarViewportSync()
     if (ts.lastFrame && client.visible) {
