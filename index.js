@@ -299,8 +299,20 @@ export function apply(ctx, config = {}) {
         'cache-control': 'no-store',
         ...corsHeaders(req)
       }
+      const controlClients = []
+      for (const c of manager.controlClients) {
+        controlClients.push({ sessionId: c.sessionId || null, ua: c.ua || '', origin: c.origin || '' })
+      }
       res.writeHead(200, headers)
-      res.end(JSON.stringify({ ok: true, service: name, ...manager.getState(sid), captureBridge: captureBridge.getStatus() }))
+      res.end(JSON.stringify({
+        ok: true,
+        service: name,
+        ...manager.getState(sid),
+        controlClientsCount: controlClients.length,
+        controlClients,
+        recentRejectedOrigins,
+        captureBridge: captureBridge.getStatus()
+      }))
     }
   }), 'dsh-ai-browser: health route')
 
@@ -424,6 +436,7 @@ export function apply(ctx, config = {}) {
   }), 'dsh-ai-browser: extension create-tab route')
 
   // Live screencast + input + control WebSocket upgrade
+  const recentRejectedOrigins = []
   const wss = new WebSocketServer({ noServer: true })
   ctx.effect(() => () => {
     try { wss.close() } catch {}
@@ -440,6 +453,16 @@ export function apply(ctx, config = {}) {
     },
     handler: (req, socket, head) => {
       if (!isLocalOrigin(req)) {
+        try {
+          recentRejectedOrigins.push({
+            at: Date.now(),
+            host: String((req.headers && req.headers.host) || ''),
+            forwardedHost: String((req.headers && req.headers['x-forwarded-host']) || ''),
+            origin: String((req.headers && req.headers.origin) || ''),
+            ua: String((req.headers && req.headers['user-agent']) || '').slice(0, 80)
+          })
+          if (recentRejectedOrigins.length > 8) recentRejectedOrigins.shift()
+        } catch {}
         socket.destroy()
         return
       }
@@ -469,6 +492,8 @@ export function apply(ctx, config = {}) {
         const client = {
           visible: true,
           pageId: reqPageId,
+          ua: String((req.headers && req.headers['user-agent']) || '').slice(0, 80),
+          origin: String((req.headers && req.headers.origin) || ''),
           send(obj) {
             if (ws.readyState === 1) ws.send(JSON.stringify(obj))
           },

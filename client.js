@@ -2669,11 +2669,17 @@ window.__ModuleLoader__.load({
                 var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
                 var addr = makeResourceAddress(act.sessionId, act.pageId);
                 if (act.type === 'auto-open' || act.type === 'focus-tab') {
-                  if (resourceTypeReady && sr && typeof sr.openResourceIn === 'function') {
-                    sr.openResourceIn(act.sessionId, addr, { revealIfOpened: true });
-                    if (act.type === 'auto-open' && String(act.sessionId) === trackedSid) trackedExpanded = true;
-                  } else if (resourceTypeReady && sr && typeof sr.openResource === 'function') {
-                    sr.openResource(addr, { revealIfOpened: true });
+                  if (resourceTypeReady && sr && (typeof sr.openResource === 'function' || typeof sr.openResourceIn === 'function')) {
+                    if (cur2 === act.sessionId && typeof sr.openResource === 'function') {
+                      sr.openResource(addr, { revealIfOpened: true });
+                    } else if (typeof sr.openResourceIn === 'function') {
+                      sr.openResourceIn(act.sessionId, addr, { revealIfOpened: true });
+                    } else {
+                      sr.openResource(addr, { revealIfOpened: true });
+                    }
+                    if (!findResourceTab(act.sessionId, act.pageId)) {
+                      throw new Error('sidebar store not adopted yet');
+                    }
                     if (act.type === 'auto-open' && String(act.sessionId) === trackedSid) trackedExpanded = true;
                   } else {
                     var svc = bsRef.svc || (typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null);
@@ -2691,8 +2697,8 @@ window.__ModuleLoader__.load({
                 }
                 pendingActions = pendingActions.filter(function (x) { return x !== act; });
               } catch (e) {
-                if ((attempt || 0) < 6) {
-                  setTimeout(function () { runAction(act, (attempt || 0) + 1); }, 250);
+                if ((attempt || 0) < 16) {
+                  setTimeout(function () { runAction(act, (attempt || 0) + 1); }, 300);
                 }
               }
             }, 150);

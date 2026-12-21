@@ -934,27 +934,34 @@ async function execRpcCommand(tabId, method, params = {}) {
           }
           return parts.join(' > ');
         };
+        const MODAL_SEL = 'dialog[open],[role="dialog"],[aria-modal="true"],.el-dialog,.el-message-box,.ant-modal,.modal,.dialog';
         const nodes = root.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="textbox"],[contenteditable="true"],[onclick]');
-        const items = [];
-        let truncated = false;
+        const modalItems = [];
+        const normalItems = [];
         for (const el of nodes) {
           const r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0) continue;
           const st = getComputedStyle(el);
           if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) continue;
           if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
-          if (items.length >= ${maxItems}) { truncated = true; break; }
           const isPwd = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';
           const safeVal = isPwd ? (el.value ? '•'.repeat(Math.min(String(el.value).length, 32)) : '') : el.value;
-          items.push({
+          const inModal = !!(el.closest && el.closest(MODAL_SEL));
+          const item = {
             tag: el.tagName.toLowerCase(),
             role: el.getAttribute('role') || undefined,
             type: el.getAttribute('type') || undefined,
+            ...(inModal ? { inModal: true } : {}),
             text: (el.innerText || safeVal || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
             selector: cssPath(el),
             box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
-          });
+          };
+          if (inModal) modalItems.push(item);
+          else normalItems.push(item);
         }
+        const combined = modalItems.length ? modalItems.concat(normalItems) : normalItems;
+        const truncated = combined.length > ${maxItems};
+        const items = combined.slice(0, ${maxItems});
         return {
           url: location.href,
           title: document.title,
