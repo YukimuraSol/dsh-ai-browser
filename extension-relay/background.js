@@ -934,7 +934,21 @@ async function execRpcCommand(tabId, method, params = {}) {
           }
           return parts.join(' > ');
         };
-        const MODAL_SEL = 'dialog[open],[role="dialog"],[aria-modal="true"],.el-dialog,.el-message-box,.ant-modal,.modal,.dialog';
+        const MODAL_SEL = 'dialog[open],[role="dialog"],[aria-modal="true"],.el-dialog,.el-message-box,.ant-modal,.modal,.dialog,.auth-modal';
+        const isInModal = (el) => {
+          if (el.closest && el.closest(MODAL_SEL)) return true;
+          let cur = el.parentElement;
+          while (cur && cur !== document.body) {
+            const cs = getComputedStyle(cur);
+            const z = parseInt(cs.zIndex, 10);
+            if (cs.position === 'fixed' && Number.isFinite(z) && z >= 50) {
+              const cr = cur.getBoundingClientRect();
+              if (cr.width >= 200 && cr.height >= 120) return true;
+            }
+            cur = cur.parentElement;
+          }
+          return false;
+        };
         const nodes = root.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="textbox"],[contenteditable="true"],[onclick]');
         const modalItems = [];
         const normalItems = [];
@@ -946,7 +960,7 @@ async function execRpcCommand(tabId, method, params = {}) {
           if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
           const isPwd = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';
           const safeVal = isPwd ? (el.value ? '•'.repeat(Math.min(String(el.value).length, 32)) : '') : el.value;
-          const inModal = !!(el.closest && el.closest(MODAL_SEL));
+          const inModal = isInModal(el);
           const item = {
             tag: el.tagName.toLowerCase(),
             role: el.getAttribute('role') || undefined,

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DSH AI Browser Relay",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "将本机真实 Chrome 标签页通过本地 WebSocket 安全中继到 DSH AI 浏览器侧边栏（按需附着、默认关闭、绝不强抢前台焦点）。",
   "permissions": [
     "debugger",

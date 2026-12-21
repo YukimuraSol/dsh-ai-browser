@@ -725,7 +725,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_snapshot',
-    description: 'Inspect the current page of this session in the DSH AI browser: returns URL, title, viewport, scroll position, and a compact list of visible interactive elements with CSS selectors and bounding boxes.',
+    description: 'Inspect the current page of this session in the DSH AI browser: returns URL, title, viewport, scroll position, and visible interactive elements with CSS selectors and bounding boxes. Modal/dialog elements are listed first (inModal:true); password values are masked.',
     timeoutMs: 20000,
     parameters: {
       maxItems: { type: 'number', description: 'Max interactive elements to return (default 120, max 300).' },
@@ -771,7 +771,7 @@ export function apply(ctx, config = {}) {
             index: { type: 'number', description: '0-based option index for action="select".' },
             all: { type: 'boolean', description: 'For action="text": true to return texts[] of all matching visible elements (returns [] immediately if none match).' },
             maxChars: { type: 'number', description: 'For action="text": max characters per item (default 1500, max 8000).' },
-            key: { type: 'string', description: 'Key name for press (e.g. Enter, Escape).' },
+            key: { type: 'string', description: 'Key name or combo for press (e.g. Enter, Escape, Control+v).' },
             dx: { type: 'number', description: 'Horizontal delta for scroll, drag, or mousemove.' },
             dy: { type: 'number', description: 'Vertical delta for scroll, drag, or mousemove.' },
             ms: { type: 'number', description: 'Delay milliseconds for wait (omit when waiting on selector/role/text).' },

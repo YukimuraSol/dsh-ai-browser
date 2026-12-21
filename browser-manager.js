@@ -3452,10 +3452,28 @@ export class BrowserManager {
     }
     const remainingSteps = steps.slice(startIdx)
     // Resolve upload file paths locally before forwarding to extension DOM.setFileInputFiles,
-    // and rewrite Control+v / Meta+v paste combos to host clipboard -> Input.insertText
+    // Execute steps in exact order; rewrite Control+v / Meta+v paste combos to host clipboard
     // (Chromium/Quark extensions ignore CDP Input.dispatchKeyEvent commands:['paste']).
-    const normalizedSteps = []
-    for (const step of remainingSteps) {
+    // If a paste step has no selector, flush preceding steps first so focus clicks run before insertText.
+    const allResults = []
+    let lastRes = null
+    let pendingBatch = []
+    let batchStepOffset = 0
+    const flushBatch = async () => {
+      if (pendingBatch.length === 0) return
+      const r = await this.relayHub.rpc(ts.pageId, 'act', { steps: pendingBatch }, 60000)
+      lastRes = r
+      if (r && Array.isArray(r.results)) {
+        for (let k = 0; k < r.results.length; k++) {
+          allResults.push({ ...r.results[k], index: batchStepOffset + k })
+        }
+      }
+      batchStepOffset += pendingBatch.length
+      pendingBatch = []
+    }
+    ts._extActRealtimeCursorCount = 0
+    for (let si = 0; si < remainingSteps.length; si++) {
+      const step = remainingSteps[si]
       if (step && (step.action === 'upload' || step.action === 'set_files')) {
         const rawFiles = step.files !== undefined ? step.files : step.file
         const list = Array.isArray(rawFiles) ? rawFiles : (rawFiles != null ? [rawFiles] : [])
@@ -3464,30 +3482,33 @@ export class BrowserManager {
           if (!existsSync(abs)) throw new Error(`File not found for upload: ${abs}`)
           return abs
         })
-        normalizedSteps.push({ ...step, files: resolvedPaths })
+        pendingBatch.push({ ...step, files: resolvedPaths })
         continue
       }
       if (step && step.action === 'press' && this._isPasteComboKey(step.key)) {
         const clipText = await this._readOsClipboardText()
         if (clipText !== null) {
           if (step.selector) {
-            // Use existing 'fill' action so even previously-loaded MV3 extension SWs handle paste cleanly.
-            normalizedSteps.push({
+            pendingBatch.push({
               action: 'fill',
               selector: step.selector,
               value: clipText
             })
             continue
           }
+          await flushBatch()
           await this.relayHub.rpc(ts.pageId, 'input', { kind: 'insertText', text: clipText }, 15000)
-          normalizedSteps.push({ action: 'wait', ms: 50 })
+          allResults.push({ index: batchStepOffset, action: 'press', ok: true, pastedFromClipboard: true })
+          batchStepOffset += 1
           continue
         }
       }
-      normalizedSteps.push(step)
+      pendingBatch.push(step)
     }
-    ts._extActRealtimeCursorCount = 0
-    const res = await this.relayHub.rpc(ts.pageId, 'act', { steps: normalizedSteps }, 60000)
+    await flushBatch()
+    const res = lastRes
+      ? { ...lastRes, results: allResults }
+      : { ok: true, results: allResults, url: ts.lastUrl || '', title: ts.lastTitle || '' }
     if (!(ts._extActRealtimeCursorCount > 0) && res && Array.isArray(res.results)) {
       const actionLabels = { click: '点击', hover: '悬停', fill: '输入', scroll: '滚动' }
       for (let i = 0; i < res.results.length; i++) {
