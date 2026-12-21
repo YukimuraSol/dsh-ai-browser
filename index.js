@@ -299,18 +299,12 @@ export function apply(ctx, config = {}) {
         'cache-control': 'no-store',
         ...corsHeaders(req)
       }
-      const controlClients = []
-      for (const c of manager.controlClients) {
-        controlClients.push({ sessionId: c.sessionId || null, ua: c.ua || '', origin: c.origin || '' })
-      }
       res.writeHead(200, headers)
       res.end(JSON.stringify({
         ok: true,
         service: name,
         ...manager.getState(sid),
-        controlClientsCount: controlClients.length,
-        controlClients,
-        recentRejectedOrigins,
+        controlClientsCount: manager.controlClients.size,
         captureBridge: captureBridge.getStatus()
       }))
     }
@@ -436,7 +430,6 @@ export function apply(ctx, config = {}) {
   }), 'dsh-ai-browser: extension create-tab route')
 
   // Live screencast + input + control WebSocket upgrade
-  const recentRejectedOrigins = []
   const wss = new WebSocketServer({ noServer: true })
   ctx.effect(() => () => {
     try { wss.close() } catch {}
@@ -447,22 +440,17 @@ export function apply(ctx, config = {}) {
     auth: (req) => {
       try {
         const u = new URL((req && req.url) || '/', 'http://127.0.0.1')
-        if (u.searchParams.get('role') === 'relay') return 'anonymous'
+        const role = u.searchParams.get('role') || 'tab'
+        if (role === 'relay') return 'anonymous'
+        const pairing = typeof ctx.get === 'function' ? ctx.get('remoteWebUiPairing') : null
+        if (pairing && typeof pairing.isPairedDevice === 'function' && pairing.isPairedDevice(req)) {
+          return 'anonymous'
+        }
       } catch {}
       return 'required'
     },
     handler: (req, socket, head) => {
       if (!isLocalOrigin(req)) {
-        try {
-          recentRejectedOrigins.push({
-            at: Date.now(),
-            host: String((req.headers && req.headers.host) || ''),
-            forwardedHost: String((req.headers && req.headers['x-forwarded-host']) || ''),
-            origin: String((req.headers && req.headers.origin) || ''),
-            ua: String((req.headers && req.headers['user-agent']) || '').slice(0, 80)
-          })
-          if (recentRejectedOrigins.length > 8) recentRejectedOrigins.shift()
-        } catch {}
         socket.destroy()
         return
       }
@@ -492,8 +480,6 @@ export function apply(ctx, config = {}) {
         const client = {
           visible: true,
           pageId: reqPageId,
-          ua: String((req.headers && req.headers['user-agent']) || '').slice(0, 80),
-          origin: String((req.headers && req.headers.origin) || ''),
           send(obj) {
             if (ws.readyState === 1) ws.send(JSON.stringify(obj))
           },
