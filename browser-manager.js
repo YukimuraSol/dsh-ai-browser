@@ -306,9 +306,6 @@ export class BrowserManager {
     if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
     if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
     if (this.viewportMode === 'custom') return { ...this.viewport }
-    if (this.getOpenSidebarCount() === 0) {
-      return { ...VIEWPORT_PRESETS.desktop }
-    }
     return {
       width: clampInt(this.followSize.width, 180, 2560, 960),
       height: clampInt(this.followSize.height, 180, 1600, 760)
@@ -369,7 +366,7 @@ export class BrowserManager {
       viewportMode: isExt ? 'external' : this.viewportMode,
       viewport: effectiveViewport,
       dpr: this._resolveDpr(),
-      degradedToDesktop: !isExt && this.viewportMode === 'follow' && openSidebarCount === 0,
+      degradedToDesktop: false,
       followSizeInitialized: this._hasFollowSize,
       openSidebarCount,
       aiBusy: s.aiBusy,
@@ -514,6 +511,32 @@ export class BrowserManager {
     }
   }
 
+  setSessionSidebarDefaultOpen(sessionId, open) {
+    const sid = String(sessionId || '__default__')
+    if (!sid || sid === '__default__') return
+    const s = this._getSession(sid)
+    s.sidebarDefaultOpen = !!open
+  }
+
+  replaySessionToControlClient(client, sessionId) {
+    const sid = String(sessionId || '')
+    if (!sid || sid === '__default__' || !client) return
+    const s = this.sessions.get(sid)
+    const openTabs = s ? s.tabStates.filter((t) => t && t.sidebarOpen) : []
+    try {
+      client.send({ type: 'sync-tabs', sessionId: sid, pageIds: openTabs.map((t) => t.pageId) })
+    } catch {}
+    if (!s || s.sidebarDefaultOpen !== true) return
+    if (openTabs.length === 0) return
+    const focusTs = (s.aiControlledPageId ? openTabs.find((t) => t.pageId === s.aiControlledPageId) : null) || openTabs[openTabs.length - 1]
+    for (const ts of openTabs) {
+      try { client.send({ type: 'auto-open', sessionId: sid, pageId: ts.pageId }) } catch {}
+    }
+    if (focusTs) {
+      try { client.send({ type: 'focus-tab', sessionId: sid, pageId: focusTs.pageId }) } catch {}
+    }
+  }
+
   addControlClient(client) {
     this.controlClients.add(client)
     if (this._pendingControlEvents.size > 0) {
@@ -523,16 +546,16 @@ export class BrowserManager {
       this._pendingControlEvents.clear()
       return
     }
-    // Replay active AI-controlled or sidebar-open sessions so a remote/refreshed
-    // client automatically restores the live browser tab view.
+    if (client.sessionId) {
+      this.replaySessionToControlClient(client, client.sessionId)
+      return
+    }
+    // Replay sessions with sidebarDefaultOpen === true so a refreshed/remote client
+    // restores all open browser tabs and focuses the active/AI-controlled page.
     for (const [sid, s] of this.sessions.entries()) {
       if (!sid || sid === '__default__') continue
-      const pageId = s.aiControlledPageId || null
-      if (!pageId) continue
-      const ts = this._getTabState(s, pageId)
-      if (!ts || !ts.sidebarOpen) continue
-      try { client.send({ type: 'auto-open', sessionId: sid, pageId: ts.pageId }) } catch {}
-      try { client.send({ type: 'focus-tab', sessionId: sid, pageId: ts.pageId }) } catch {}
+      if (s.sidebarDefaultOpen !== true) continue
+      this.replaySessionToControlClient(client, sid)
     }
   }
 
@@ -545,9 +568,9 @@ export class BrowserManager {
     if (!sid || sid === '__default__') return
     const s = this._getSession(sid)
     const ts = (pageId ? this._getTabState(s, pageId) : null) || this._getDisplayTabState(s) || this._newTabState(s, pageId)
+    s.sidebarDefaultOpen = true
     if (!ts.sidebarOpen) {
       ts.sidebarOpen = true
-      this._scheduleSidebarViewportSync()
     }
     this._sendControl({ type: 'auto-open', sessionId: sid, pageId: ts.pageId })
   }
@@ -715,16 +738,8 @@ export class BrowserManager {
   }
 
   _scheduleSidebarViewportSync() {
-    if (this.viewportMode === 'follow' && this.getOpenSidebarCount() === 0) {
-      if (!this._degradeTimer) {
-        this._degradeTimer = setTimeout(() => {
-          this._degradeTimer = null
-          this._syncAllSessionsViewport().catch(() => {})
-        }, 150)
-      }
-      return
-    }
-    this._syncAllSessionsViewport().catch(() => {})
+    // Collapsing/expanding the sidebar is NOT a viewport resize signal.
+    // Keep followSize unchanged until a real container resize or explicit preset switch occurs.
   }
 
   /**
@@ -757,7 +772,12 @@ export class BrowserManager {
     if (ts.lastFrame && client.visible) {
       try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
     }
-    this._syncScreencast(ts).catch(() => {})
+    if (ts.source === 'external') {
+      this._refreshExternalTabState(ts)
+      this._syncExternalWatch(ts)
+    } else {
+      this._syncScreencast(ts).catch(() => {})
+    }
     return ts.pageId
   }
 
@@ -782,7 +802,12 @@ export class BrowserManager {
     if (client.visible && ts.lastFrame) {
       try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
     }
-    this._syncScreencast(ts).catch(() => {})
+    if (ts.source === 'external') {
+      this._refreshExternalTabState(ts)
+      this._syncExternalWatch(ts)
+    } else {
+      this._syncScreencast(ts).catch(() => {})
+    }
   }
 
   _scheduleSuspendCheck(s, ts) {
@@ -2922,8 +2947,8 @@ export class BrowserManager {
         for (const s of this.sessions.values()) {
           const ts = this._getTabState(s, pageId)
           if (!ts || ts.source !== 'external') continue
-          // Iron rule: stream ONLY when connected && sidebar watching && visibility === VISIBLE
-          if (!ts.extAvailable || ts.extVisibility !== 'VISIBLE' || !this._hasVisibleClient(ts)) continue
+          // Cache latest frame whenever external tab is VISIBLE (even before sidebar WS attaches)
+          if (!ts.extAvailable || ts.extVisibility !== 'VISIBLE') continue
           if (ev.meta && ev.meta.width > 0 && ev.meta.height > 0) {
             const nextW = Math.round(Number(ev.meta.width))
             const nextH = Math.round(Number(ev.meta.height))
@@ -2934,6 +2959,7 @@ export class BrowserManager {
             }
           }
           ts.lastFrame = { data: ev.data, buf, meta: ev.meta }
+          if (!this._hasVisibleClient(ts)) continue
           for (const c of ts.clients) {
             if (!c.visible) continue
             try {
@@ -3003,7 +3029,7 @@ export class BrowserManager {
     const conn = !!(ts.extInstanceId && this.relayHub.isInstanceConnected(ts.extInstanceId))
     // Streaming unique condition: connected && sidebar watching && B(T) === VISIBLE
     const want = !!(conn && live && live.visibility === 'VISIBLE' && this._hasVisibleClient(ts))
-    if (want !== ts.screencastActive) {
+    if (want !== ts.screencastActive || (want && !ts.lastFrame)) {
       ts.screencastActive = want
       this.relayHub.setWatch(ts.pageId, want, {
         quality: this.screencastQuality,
@@ -3421,18 +3447,41 @@ export class BrowserManager {
       }
     }
     const remainingSteps = steps.slice(startIdx)
-    // Resolve upload file paths locally before forwarding to extension DOM.setFileInputFiles
-    const normalizedSteps = remainingSteps.map((step) => {
-      if (!step || (step.action !== 'upload' && step.action !== 'set_files')) return step
-      const rawFiles = step.files !== undefined ? step.files : step.file
-      const list = Array.isArray(rawFiles) ? rawFiles : (rawFiles != null ? [rawFiles] : [])
-      const resolvedPaths = list.map((p) => {
-        const abs = resolve(String(p || '').trim())
-        if (!existsSync(abs)) throw new Error(`File not found for upload: ${abs}`)
-        return abs
-      })
-      return { ...step, files: resolvedPaths }
-    })
+    // Resolve upload file paths locally before forwarding to extension DOM.setFileInputFiles,
+    // and rewrite Control+v / Meta+v paste combos to host clipboard -> Input.insertText
+    // (Chromium/Quark extensions ignore CDP Input.dispatchKeyEvent commands:['paste']).
+    const normalizedSteps = []
+    for (const step of remainingSteps) {
+      if (step && (step.action === 'upload' || step.action === 'set_files')) {
+        const rawFiles = step.files !== undefined ? step.files : step.file
+        const list = Array.isArray(rawFiles) ? rawFiles : (rawFiles != null ? [rawFiles] : [])
+        const resolvedPaths = list.map((p) => {
+          const abs = resolve(String(p || '').trim())
+          if (!existsSync(abs)) throw new Error(`File not found for upload: ${abs}`)
+          return abs
+        })
+        normalizedSteps.push({ ...step, files: resolvedPaths })
+        continue
+      }
+      if (step && step.action === 'press' && this._isPasteComboKey(step.key)) {
+        const clipText = await this._readOsClipboardText()
+        if (clipText !== null) {
+          if (step.selector) {
+            // Use existing 'fill' action so even previously-loaded MV3 extension SWs handle paste cleanly.
+            normalizedSteps.push({
+              action: 'fill',
+              selector: step.selector,
+              value: clipText
+            })
+            continue
+          }
+          await this.relayHub.rpc(ts.pageId, 'input', { kind: 'insertText', text: clipText }, 15000)
+          normalizedSteps.push({ action: 'wait', ms: 50 })
+          continue
+        }
+      }
+      normalizedSteps.push(step)
+    }
     ts._extActRealtimeCursorCount = 0
     const res = await this.relayHub.rpc(ts.pageId, 'act', { steps: normalizedSteps }, 60000)
     if (!(ts._extActRealtimeCursorCount > 0) && res && Array.isArray(res.results)) {
@@ -3485,5 +3534,34 @@ export class BrowserManager {
       url: res.url || ts.savedUrl || '',
       viewport: { ...(ts.extViewport || { width: 1280, height: 800 }) }
     }
+  }
+
+  _isPasteComboKey(rawKey) {
+    const k = String(rawKey || '').trim().toLowerCase()
+    return k === 'control+v' || k === 'ctrl+v' || k === 'meta+v' || k === 'cmd+v' || k === 'command+v'
+  }
+
+  async _readOsClipboardText() {
+    const exec = (cmd, args) => new Promise((resolve) => {
+      execFile(cmd, args, { windowsHide: true, timeout: 4000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+        if (err) return resolve(null)
+        const s = String(stdout ?? '')
+        resolve(s.replace(/\r?\n$/, ''))
+      })
+    })
+    if (process.platform === 'win32') {
+      return exec('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $t = Get-Clipboard -Raw -ErrorAction SilentlyContinue; if ($null -ne $t) { [Console]::Out.Write($t) }'
+      ])
+    }
+    if (process.platform === 'darwin') {
+      return exec('pbpaste', [])
+    }
+    const wl = await exec('wl-paste', ['--no-newline'])
+    if (wl !== null) return wl
+    return exec('xclip', ['-selection', 'clipboard', '-o'])
   }
 }

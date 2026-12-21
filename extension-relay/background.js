@@ -66,7 +66,7 @@ function genInstanceId() {
 
 function detectBrowserName() {
   const ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '')
-  if (/Quark\//i.test(ua)) return 'Quark'
+  if (/Quark/i.test(ua)) return 'Quark'
   if (/Edg\//i.test(ua)) return 'Edge'
   if (/Brave/i.test(ua)) return 'Brave'
   if (/OPR\//i.test(ua)) return 'Opera'
@@ -475,13 +475,68 @@ async function detachAllTabs() {
   }
 }
 
-async function reconcileTabWatch(tabId) {
+function stopFallbackCaptureTimer(tabId) {
+  const d = debuggerState.get(tabId)
+  if (!d) return
+  if (d.screencastFallbackCheckTimer) {
+    clearTimeout(d.screencastFallbackCheckTimer)
+    d.screencastFallbackCheckTimer = null
+  }
+  if (d.fallbackCaptureTimer) {
+    clearInterval(d.fallbackCaptureTimer)
+    d.fallbackCaptureTimer = null
+  }
+}
+
+async function pushOneCaptureFrame(tabId, quality = 80) {
+  if (!enabled || !wsConnected) return
+  const curTab = tabCache.get(tabId)
+  if (!curTab || curTab.visibility !== 'VISIBLE' || !watchedTabs.has(tabId)) return
+  const cap = await cdpSend(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: Number(quality) || 80 }).catch(() => null)
+  if (!cap || !cap.data || !enabled || !wsConnected) return
+  const tabAfter = tabCache.get(tabId)
+  if (!tabAfter || tabAfter.visibility !== 'VISIBLE' || !watchedTabs.has(tabId)) return
+  sendWs({
+    type: 'frame',
+    instanceId,
+    tabId,
+    data: cap.data,
+    meta: {
+      width: tabAfter.width || 1280,
+      height: tabAfter.height || 800,
+      timestamp: Date.now() / 1000
+    }
+  })
+}
+
+function startFallbackCaptureLoop(tabId, quality = 80) {
+  const d = getDbg(tabId)
+  if (d.fallbackCaptureTimer) return
+  let inFlight = false
+  d.fallbackCaptureTimer = setInterval(() => {
+    if (!enabled || !wsConnected || !watchedTabs.has(tabId)) {
+      stopFallbackCaptureTimer(tabId)
+      return
+    }
+    const curTab = tabCache.get(tabId)
+    if (!curTab || curTab.visibility !== 'VISIBLE') {
+      stopFallbackCaptureTimer(tabId)
+      return
+    }
+    if (inFlight) return
+    inFlight = true
+    pushOneCaptureFrame(tabId, quality).finally(() => { inFlight = false })
+  }, 250)
+}
+
+async function reconcileTabWatch(tabId, { forceFrame = false } = {}) {
   const watchOpts = watchedTabs.get(tabId)
   const tab = tabCache.get(tabId)
   const shouldStream = !!(enabled && wsConnected && watchOpts && tab && tab.visibility === 'VISIBLE')
   const d = debuggerState.get(tabId)
 
   if (!shouldStream) {
+    stopFallbackCaptureTimer(tabId)
     if (d && d.screencastActive) {
       await stopScreencastIfRunning(tabId)
     }
@@ -491,36 +546,39 @@ async function reconcileTabWatch(tabId) {
     return
   }
 
+  const q = Number(watchOpts.quality) || 80
   try {
     const attached = await ensureAttached(tabId)
-    if (attached.screencastActive) return
-    const q = Number(watchOpts.quality) || 80
+    if (attached.screencastActive) {
+      if (forceFrame) pushOneCaptureFrame(tabId, q).catch(() => {})
+      return
+    }
     await cdpSend(tabId, 'Page.enable', {}).catch(() => {})
-    await cdpSend(tabId, 'Page.startScreencast', {
-      format: 'jpeg',
-      quality: q,
-      maxWidth: Number(watchOpts.maxWidth) || 1920,
-      maxHeight: Number(watchOpts.maxHeight) || 1200,
-      everyNthFrame: 1
-    })
-    attached.screencastActive = true
-    // Push one immediate initial frame so static pages render right away on open / reconnect
-    cdpSend(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: q }).then((cap) => {
-      if (!cap || !cap.data || !enabled || !wsConnected) return
-      const curTab = tabCache.get(tabId)
-      if (!curTab || curTab.visibility !== 'VISIBLE' || !watchedTabs.has(tabId)) return
-      sendWs({
-        type: 'frame',
-        instanceId,
-        tabId,
-        data: cap.data,
-        meta: {
-          width: curTab.width || 1280,
-          height: curTab.height || 800,
-          timestamp: Date.now() / 1000
-        }
+    attached.gotScreencastFrame = false
+    stopFallbackCaptureTimer(tabId)
+    try {
+      await cdpSend(tabId, 'Page.startScreencast', {
+        format: 'jpeg',
+        quality: q,
+        maxWidth: Number(watchOpts.maxWidth) || 1920,
+        maxHeight: Number(watchOpts.maxHeight) || 1200,
+        everyNthFrame: 1
       })
-    }).catch(() => {})
+      attached.screencastActive = true
+      attached.screencastFallbackCheckTimer = setTimeout(() => {
+        attached.screencastFallbackCheckTimer = null
+        if (!enabled || !wsConnected || !watchedTabs.has(tabId)) return
+        if (!attached.gotScreencastFrame) {
+          startFallbackCaptureLoop(tabId, q)
+        }
+      }, 1500)
+    } catch (scErr) {
+      lastError = String(scErr && scErr.message || scErr)
+      attached.screencastActive = true
+      startFallbackCaptureLoop(tabId, q)
+    }
+    // Push one immediate initial frame so static pages render right away on open / reconnect
+    pushOneCaptureFrame(tabId, q).catch(() => {})
   } catch (err) {
     lastError = String(err && err.message || err)
   }
@@ -597,6 +655,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   if (!enabled || !wsConnected) return
   if (method === 'Page.screencastFrame' && params && params.data) {
+    const d = debuggerState.get(tabId)
+    if (d) {
+      d.gotScreencastFrame = true
+      stopFallbackCaptureTimer(tabId)
+    }
     if (params.sessionId != null) {
       cdpSend(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {})
     }
@@ -881,11 +944,13 @@ async function execRpcCommand(tabId, method, params = {}) {
           if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) continue;
           if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
           if (items.length >= ${maxItems}) { truncated = true; break; }
+          const isPwd = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';
+          const safeVal = isPwd ? (el.value ? '•'.repeat(Math.min(String(el.value).length, 32)) : '') : el.value;
           items.push({
             tag: el.tagName.toLowerCase(),
             role: el.getAttribute('role') || undefined,
             type: el.getAttribute('type') || undefined,
-            text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
+            text: (el.innerText || safeVal || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
             selector: cssPath(el),
             box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
           });
@@ -940,11 +1005,66 @@ async function execRpcCommand(tabId, method, params = {}) {
             if (!q || !q.nodeId) throw new Error(`File input not found: ${sel}`)
             await cdpSend(tabId, 'DOM.setFileInputFiles', { nodeId: q.nodeId, files })
             results.push({ index: i, action, ok: true, count: files.length })
+          } else if (action === 'paste_text') {
+            if (step.selector) {
+              await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(String(step.selector))}); if (!el) throw new Error('Selector not found'); el.focus(); })()`)
+            }
+            const text = String(step.text ?? '')
+            if (text.length > 0) {
+              await cdpSend(tabId, 'Input.insertText', { text })
+            }
+            results.push({ index: i, action: 'press', ok: true, key: String(step.originalKey || 'Control+v'), pastedLength: text.length, via: 'clipboard-insertText' })
           } else if (action === 'press') {
-            const key = String(step.key || 'Enter')
-            await cdpSend(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key })
-            await cdpSend(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key })
-            results.push({ index: i, action, ok: true, key })
+            const rawKey = String(step.key || 'Enter').trim()
+            if (step.selector) {
+              await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(String(step.selector))}); if (!el) throw new Error('Selector not found'); el.focus(); })()`)
+            }
+            const parts = rawKey.split('+').map((s) => s.trim()).filter(Boolean)
+            let modifiers = 0
+            const nonMods = []
+            for (const p of parts) {
+              const low = p.toLowerCase()
+              if (low === 'alt') modifiers |= 1
+              else if (low === 'ctrl' || low === 'control') modifiers |= 2
+              else if (low === 'meta' || low === 'cmd' || low === 'command') modifiers |= 4
+              else if (low === 'shift') modifiers |= 8
+              else nonMods.push(p)
+            }
+            const mainKey = nonMods.length ? nonMods[nonMods.length - 1] : rawKey
+            const mainLow = mainKey.toLowerCase()
+            const isSingleAlpha = mainKey.length === 1 && /[a-zA-Z]/.test(mainKey)
+            const code = isSingleAlpha
+              ? `Key${mainKey.toUpperCase()}`
+              : (mainKey.length === 1 && /[0-9]/.test(mainKey) ? `Digit${mainKey}` : mainKey)
+            const vkMap = { enter: 13, tab: 9, escape: 27, esc: 27, backspace: 8, delete: 46, space: 32, ' ': 32, arrowup: 38, arrowdown: 40, arrowleft: 37, arrowright: 39 }
+            const windowsVirtualKeyCode = isSingleAlpha
+              ? mainKey.toUpperCase().charCodeAt(0)
+              : (mainKey.length === 1 && /[0-9]/.test(mainKey) ? mainKey.charCodeAt(0) : (vkMap[mainLow] || 0))
+            const commands = []
+            if ((modifiers & 2) || (modifiers & 4)) {
+              if (mainLow === 'v') commands.push('paste')
+              else if (mainLow === 'a') commands.push('selectAll')
+              else if (mainLow === 'c') commands.push('copy')
+              else if (mainLow === 'x') commands.push('cut')
+            }
+            const downParams = {
+              type: 'keyDown',
+              key: mainKey,
+              code,
+              modifiers,
+              ...(windowsVirtualKeyCode ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode } : {}),
+              ...(commands.length ? { commands } : {})
+            }
+            const upParams = {
+              type: 'keyUp',
+              key: mainKey,
+              code,
+              modifiers,
+              ...(windowsVirtualKeyCode ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode } : {})
+            }
+            await cdpSend(tabId, 'Input.dispatchKeyEvent', downParams)
+            await cdpSend(tabId, 'Input.dispatchKeyEvent', upParams)
+            results.push({ index: i, action, ok: true, key: rawKey, modifiers, ...(commands.length ? { commands } : {}) })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
             const dy = Number(step.dy) || 0
@@ -1018,7 +1138,11 @@ async function execRpcCommand(tabId, method, params = {}) {
                   const r = n.getBoundingClientRect();
                   return r.width > 0 && r.height > 0;
                 };
-                const getText = (n) => normText(n.innerText || n.textContent || n.value || n.getAttribute('aria-label') || '');
+                const getText = (n) => {
+                  const isPwd = n.tagName === 'INPUT' && String(n.type || '').toLowerCase() === 'password';
+                  const v = isPwd ? '' : n.value;
+                  return normText(n.innerText || n.textContent || v || n.getAttribute('aria-label') || '');
+                };
                 const isInteractive = (n) => {
                   if (!n || n.nodeType !== 1) return false;
                   if (n.matches(INTERACTIVE_SEL) || n.closest(INTERACTIVE_SEL)) return true;
@@ -1613,7 +1737,7 @@ async function connectToDsh() {
         } else {
           watchedTabs.delete(tabId)
         }
-        await reconcileTabWatch(tabId)
+        await reconcileTabWatch(tabId, { forceFrame: isActive })
         return
       }
 
@@ -1674,9 +1798,16 @@ async function applyEnabledState(nextEnabled) {
 // ============================================================================
 
 chrome.tabs.onActivated.addListener(() => scheduleTabRefresh())
-chrome.tabs.onUpdated.addListener((_id, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete' || changeInfo.mutedInfo !== undefined) {
     scheduleTabRefresh()
+  }
+  if (changeInfo.status === 'complete' && enabled && wsConnected && watchedTabs.has(tabId)) {
+    const watchOpts = watchedTabs.get(tabId)
+    const tab = tabCache.get(tabId)
+    if (tab && tab.visibility === 'VISIBLE') {
+      pushOneCaptureFrame(tabId, (watchOpts && watchOpts.quality) || 80).catch(() => {})
+    }
   }
 })
 const attachRestartTimers = new Map() // tabId -> timerId

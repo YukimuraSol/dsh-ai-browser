@@ -2439,6 +2439,9 @@ window.__ModuleLoader__.load({
         var ctrlWsRef = { ws: null };
         var srRef = { sr: null };
         var resourceTypeReady = false;
+        var bsRef = { svc: null };
+        var flushRef = { fn: null };
+        var activeSidRef = { fn: null };
         attachExtensionSettings(ctx);
         // 2026-12-16: 整页刷新 / 跳转离开 DSH 页面时，浏览器会卸载页面里已打开的侧栏标签页，
         // 卸载走的也是 onClose；那不该被当成「用户点了 ×」，否则每次刷新都会销毁接管页并
@@ -2566,6 +2569,10 @@ window.__ModuleLoader__.load({
               });
             }, 'dsh-ai-browser: register native external browser tab title');
             resourceTypeReady = true;
+            if (typeof flushRef.fn === 'function') {
+              var readySid = typeof activeSidRef.fn === 'function' ? activeSidRef.fn() : '';
+              if (readySid) flushRef.fn(readySid);
+            }
           }
         }
 
@@ -2573,6 +2580,10 @@ window.__ModuleLoader__.load({
         if (!resourceTypeReady && typeof ctx.inject === 'function') {
           ctx.inject(['sidebarRightTabs', 'sidebarRight', 'slots'], function (subCtx) {
             registerNativeResource(subCtx);
+            if (typeof flushRef.fn === 'function') {
+              var injSid = typeof activeSidRef.fn === 'function' ? activeSidRef.fn() : '';
+              if (injSid) flushRef.fn(injSid);
+            }
           });
         }
 
@@ -2590,9 +2601,6 @@ window.__ModuleLoader__.load({
             sr.openResource(makeResourceAddress(sid, pid), { revealIfOpened: true });
           } catch (e) {}
         }
-
-        var bsRef = { svc: null };
-        var flushRef = { fn: null };
 
         // Global control socket: runs independently of betterSidebar via native sidebarRight (with betterSidebar fallback)
         ctx.effect(function () {
@@ -2612,6 +2620,7 @@ window.__ModuleLoader__.load({
             var snap = svc && typeof svc.getSnapshot === 'function' ? svc.getSnapshot() : null;
             return snap && snap.sessionId ? String(snap.sessionId) : '';
           }
+          activeSidRef.fn = currentActiveSessionId;
 
           function findResourceTab(sid, pid) {
             try {
@@ -2676,11 +2685,19 @@ window.__ModuleLoader__.load({
           }
           flushRef.fn = flushForSession;
 
+          function sendControlSession(sid) {
+            if (!sid || !ws || ws.readyState !== 1) return;
+            try { ws.send(JSON.stringify({ type: 'control-session', sessionId: String(sid) })); } catch (e) {}
+          }
+
           var sr0 = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
           var unsubOnScreen = sr0 && sr0.onScreen && typeof sr0.onScreen.subscribe === 'function'
             ? sr0.onScreen.subscribe(function () {
                 var curSid = currentActiveSessionId();
-                if (curSid) flushForSession(curSid);
+                if (curSid) {
+                  sendControlSession(curSid);
+                  flushForSession(curSid);
+                }
               })
             : null;
 
@@ -2688,11 +2705,36 @@ window.__ModuleLoader__.load({
             if (disposed) return;
             ws = new WebSocket(buildWsUrl({ role: 'control' }));
             ctrlWsRef.ws = ws;
-            ws.onopen = function () { retryMs = 1000; };
+            ws.onopen = function () {
+              retryMs = 1000;
+              var curSid = currentActiveSessionId();
+              if (curSid) sendControlSession(curSid);
+            };
             ws.onmessage = function (ev) {
               var msg;
               try { msg = JSON.parse(ev.data); } catch (e) { return; }
               if (!msg || !msg.sessionId) return;
+              if (msg.type === 'sync-tabs') {
+                try {
+                  var srSync = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+                  var validSet = {};
+                  var ids = Array.isArray(msg.pageIds) ? msg.pageIds : [];
+                  for (var vi = 0; vi < ids.length; vi++) validSet[String(ids[vi])] = true;
+                  var rows = srSync && srSync.openTabs && typeof srSync.openTabs.getSnapshot === 'function'
+                    ? srSync.openTabs.getSnapshot()
+                    : [];
+                  for (var ri = 0; ri < rows.length; ri++) {
+                    var row = rows[ri];
+                    if (!row || String(row.sessionId || '') !== String(msg.sessionId)) continue;
+                    var parsedRow = parseResourceAddress(row.contentId);
+                    if (!parsedRow || !parsedRow.pageId || parsedRow.pageId === 'guide' || parsedRow.pageId === 'external') continue;
+                    if (!validSet[parsedRow.pageId] && typeof srSync.close === 'function') {
+                      srSync.close(row.tabId);
+                    }
+                  }
+                } catch (e) {}
+                return;
+              }
               if (msg.type === 'auto-open' || msg.type === 'focus-tab' || msg.type === 'close-tab') {
                 var act = { type: msg.type, sessionId: String(msg.sessionId), pageId: String(msg.pageId || '') };
                 pendingActions.push(act);

@@ -482,8 +482,14 @@ export function apply(ctx, config = {}) {
           ws.on('message', (raw) => {
             let msg
             try { msg = JSON.parse(String(raw)) } catch { return }
-            if (msg && msg.type === 'sidebar-closed' && msg.sessionId) {
-              manager.setSidebarClosed(msg.sessionId, msg.pageId || null, { forceClose: true }).catch(() => {})
+            if (!msg || !msg.sessionId) return
+            if (msg.type === 'sidebar-closed') {
+              manager.setSidebarClosed(msg.sessionId, msg.pageId || null, { forceClose: true, notifyUi: true }).catch(() => {})
+            } else if (msg.type === 'sidebar-visibility') {
+              manager.setSessionSidebarDefaultOpen(msg.sessionId, !!msg.open)
+            } else if (msg.type === 'control-session') {
+              client.sessionId = String(msg.sessionId)
+              manager.replaySessionToControlClient(client, client.sessionId)
             }
           })
           ws.on('close', () => {
@@ -493,6 +499,7 @@ export function apply(ctx, config = {}) {
         }
 
         const boundPageId = manager.addClient(sid, reqPageId, client, { newTab: forceNewTab })
+        client.send({ type: 'state', ...manager.getState(sid, boundPageId) })
 
         ws.on('message', async (raw) => {
           let msg
@@ -500,6 +507,7 @@ export function apply(ctx, config = {}) {
           try {
             if (msg.type === 'visibility') {
               manager.setClientVisible(sid, client, !!msg.visible)
+              if (msg.visible) client.send({ type: 'state', ...manager.getState(sid, boundPageId) })
             } else if (msg.type === 'start') {
               await manager.ensureStarted(sid, { pageId: boundPageId, fromUi: true })
             } else if (msg.type === 'goto' && msg.url) {
@@ -538,7 +546,7 @@ export function apply(ctx, config = {}) {
             } else if (msg.type === 'ext-switch-builtin') {
               await manager.manageControl(sid, 'tab_new', {})
             } else if (msg.type === 'close') {
-              await manager.setSidebarClosed(sid, boundPageId, { forceClose: true })
+              await manager.setSidebarClosed(sid, boundPageId, { forceClose: true, notifyUi: true })
             } else if (msg.type === 'ext-close-placeholder') {
               await manager.setSidebarClosed(sid, boundPageId, { forceClose: true, notifyUi: true })
             }

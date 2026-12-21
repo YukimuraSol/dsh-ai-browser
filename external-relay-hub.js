@@ -9,6 +9,8 @@
  *  - Heartbeat / dead-socket cleanup
  */
 
+import { execFile } from 'node:child_process'
+
 const DEFAULT_RPC_TIMEOUT_MS = 30000
 const DEFAULT_HEARTBEAT_MS = 15000
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45000
@@ -30,6 +32,48 @@ export function parseExternalPageId(pageId) {
   const tabId = Number(pageId.slice(lastColon + 1))
   if (!instanceId || !Number.isInteger(tabId) || tabId < 0) return null
   return { instanceId, tabId }
+}
+
+let _procCacheAt = 0
+let _procFallbackName = null
+let _procRefreshInFlight = false
+
+function refreshHostBrowserFallback() {
+  if (_procRefreshInFlight) return
+  if (_procCacheAt > 0 && Date.now() - _procCacheAt < 5000) return
+  _procRefreshInFlight = true
+  _procCacheAt = Date.now()
+  if (process.platform === 'win32') {
+    const cmd = 'Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName.ToLower() } | Sort-Object -Unique'
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true, timeout: 3000 }, (err, stdout) => {
+      _procRefreshInFlight = false
+      if (err) return
+      const set = new Set(String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean))
+      if (set.has('chrome')) {
+        _procFallbackName = null
+        return
+      }
+      const candidates = [
+        ['quark', 'Quark'],
+        ['msedge', 'Edge'],
+        ['brave', 'Brave'],
+        ['opera', 'Opera'],
+        ['vivaldi', 'Vivaldi'],
+        ['arc', 'Arc']
+      ]
+      const hits = candidates.filter(([proc]) => set.has(proc))
+      _procFallbackName = hits.length === 1 ? hits[0][1] : (set.has('quark') ? 'Quark' : null)
+    })
+  } else {
+    _procRefreshInFlight = false
+  }
+}
+
+function refineBrowserName(rawName) {
+  const name = String(rawName || 'Chrome').trim() || 'Chrome'
+  if (name.toLowerCase() !== 'chrome') return name
+  refreshHostBrowserFallback()
+  return _procFallbackName || name
 }
 
 function normalizeVisibility(raw) {
@@ -473,7 +517,7 @@ export class ExternalRelayHub {
       }
       out.push({
         instanceId: conn.instanceId,
-        browserName: conn.browserName,
+        browserName: refineBrowserName(conn.browserName),
         version: conn.version,
         connected: true,
         connectedAt: conn.connectedAt,

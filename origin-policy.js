@@ -24,15 +24,19 @@
  */
 export function isLocalOrigin(req) {
   const rawHost = req && req.headers ? req.headers.host : undefined
+  const rawForwardedHost = req && req.headers ? req.headers['x-forwarded-host'] : undefined
   const rawOrigin = req && req.headers ? req.headers.origin : undefined
-  const host = String(Array.isArray(rawHost) ? rawHost[0] || '' : rawHost || '')
-  const origin = String(Array.isArray(rawOrigin) ? rawOrigin[0] || '' : rawOrigin || '')
+  const host = String(Array.isArray(rawHost) ? rawHost[0] || '' : rawHost || '').trim()
+  const forwardedRaw = String(Array.isArray(rawForwardedHost) ? rawForwardedHost[0] || '' : rawForwardedHost || '')
+  const forwardedHost = forwardedRaw.split(',')[0].trim()
+  const origin = String(Array.isArray(rawOrigin) ? rawOrigin[0] || '' : rawOrigin || '').trim()
   if (!origin) return true
   const loopbackHost = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)
   if (origin === 'null') return loopbackHost
   try {
     const u = new URL(origin)
     if (u.host === host) return true
+    if (loopbackHost && forwardedHost && u.host.toLowerCase() === forwardedHost.toLowerCase()) return true
     if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') return true
     if (
       u.protocol === 'app:' ||
