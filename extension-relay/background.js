@@ -912,7 +912,7 @@ async function execRpcCommand(tabId, method, params = {}) {
       const scopeSel = JSON.stringify(String(params.selector || ''))
       const snap = await evalInTab(tabId, `(() => {
         const root = ${scopeSel} ? document.querySelector(${scopeSel}) : document.body;
-        if (!root) return { url: location.href, title: document.title, elements: [], truncated: false };
+        if (!root) return { url: location.href, title: document.title, items: [], truncated: false };
         const cssPath = (el) => {
           if (el.id) return '#' + CSS.escape(el.id);
           const parts = [];
@@ -968,7 +968,7 @@ async function execRpcCommand(tabId, method, params = {}) {
             ...(inModal ? { inModal: true } : {}),
             text: (el.innerText || safeVal || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 120),
             selector: cssPath(el),
-            box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+            box: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
           };
           if (inModal) modalItems.push(item);
           else normalItems.push(item);
@@ -981,7 +981,7 @@ async function execRpcCommand(tabId, method, params = {}) {
           title: document.title,
           scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) },
           viewport: { width: window.innerWidth, height: window.innerHeight },
-          elements: items,
+          items,
           truncated
         };
       })()`)

@@ -595,6 +595,15 @@ export function apply(ctx, config = {}) {
     },
     render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
   }
+  const renderWithOptionalImage = (_args, value) => {
+    if (value && typeof value === 'object' && value.image && value.image.attachmentId) {
+      return [
+        { type: 'text', text: JSON.stringify(value) },
+        { type: 'image', attachment: value.image }
+      ]
+    }
+    return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
+  }
   const jsonWithOptionalImageOutput = {
     schema: {
       type: 'object',
@@ -602,15 +611,91 @@ export function apply(ctx, config = {}) {
       properties: {},
       description: 'Structured JSON result from DSH AI browser, with optional inline image attachment.'
     },
-    render: (_args, value) => {
-      if (value && typeof value === 'object' && value.image && value.image.attachmentId) {
-        return [
-          { type: 'text', text: JSON.stringify(value) },
-          { type: 'image', attachment: value.image }
-        ]
-      }
-      return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
-    }
+    render: renderWithOptionalImage
+  }
+  const snapshotOutput = {
+    schema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        url: { type: 'string', description: 'Current page URL.' },
+        title: { type: 'string', description: 'Current page title.' },
+        viewport: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            width: { type: 'number' },
+            height: { type: 'number' },
+            mode: { type: 'string' }
+          },
+          description: 'CSS viewport size { width, height, mode } in CSS pixels (NOT physical screenshot pixels when DPR > 1).'
+        },
+        scroll: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            x: { type: 'number' },
+            y: { type: 'number' },
+            h: { type: 'number' }
+          },
+          description: 'Scroll position { x, y, h } in CSS pixels.'
+        },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              tag: { type: 'string' },
+              selector: { type: 'string' },
+              text: { type: 'string' },
+              role: { type: 'string' },
+              label: { type: 'string' },
+              value: { type: 'string' },
+              href: { type: 'string' },
+              inModal: { type: 'boolean' },
+              box: {
+                type: 'object',
+                additionalProperties: true,
+                properties: {
+                  x: { type: 'number' },
+                  y: { type: 'number' },
+                  w: { type: 'number' },
+                  h: { type: 'number' }
+                }
+              }
+            }
+          },
+          description: 'Visible interactive elements (modal/dialog items listed first with inModal:true). Each item has { tag, selector, text, box: { x, y, w, h } } in CSS viewport pixels, plus optional role, label, value, href, disabled, options, inModal.'
+        },
+        screenshotPath: { type: 'string', description: 'Saved PNG path when includeScreenshot=true.' },
+        source: { type: 'string', description: 'Present as "external" on real-browser relay tabs.' }
+      },
+      description: 'Page snapshot from DSH AI browser. Interactive elements are in items[] (not elements[]), with CSS viewport box coordinates.'
+    },
+    render: renderWithOptionalImage
+  }
+  const actOutput = {
+    schema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        ok: { type: 'boolean', description: 'Whether all executed steps succeeded.' },
+        results: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {}
+          },
+          description: 'Per-step execution results in order (each with index, action, ok, and action-specific fields such as text, texts, or box).'
+        },
+        url: { type: 'string', description: 'Page URL after execution.' },
+        title: { type: 'string', description: 'Page title after execution.' }
+      },
+      description: 'Batch execution result from browser_act.'
+    },
+    render: jsonOutput.render
   }
 
   async function attachScreenshotImage(exec, filePath) {
@@ -711,14 +796,14 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_snapshot',
-    description: 'Inspect the current page of this session in the DSH AI browser: returns URL, title, viewport, scroll position, and visible interactive elements with CSS selectors and bounding boxes. Modal/dialog elements are listed first (inModal:true); password values are masked.',
+    description: 'Inspect the current page of this session in the DSH AI browser. Returns { url, title, viewport, scroll, items[] } — note the interactive elements array is named "items" (NOT "elements"). Modal/dialog items are listed first (inModal:true); password values are masked. Every item.box { x, y, w, h } and viewport { width, height } are in CSS viewport pixels (matching browser_act coordinates), whereas attached PNG screenshots may be DPR-scaled physical pixels.',
     timeoutMs: 20000,
     parameters: {
-      maxItems: { type: 'number', description: 'Max interactive elements to return (default 120, max 300).' },
+      maxItems: { type: 'number', description: 'Max interactive elements to return in items[] (default 120, max 300).' },
       selector: { type: 'string', description: 'Optional CSS selector to scope the snapshot to a subtree (reduces output size on large pages).' },
       includeScreenshot: { type: 'boolean', description: 'Also save a PNG screenshot, return its path, and attach the image directly when supported.' }
     },
-    output: jsonWithOptionalImageOutput,
+    output: snapshotOutput,
     execute: async (args, exec) => {
       const res = await manager.snapshot(sessionIdOf(exec && exec.agent), {
         maxItems: args.maxItems,
@@ -735,22 +820,22 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_act',
-    description: 'Execute one or a batch of Playwright Locator browser actions on this session\'s page in a single call (ideal for PTC mode). Supported step actions: click, fill, select, press, hover, drag (drag splitter/slider from selector or fromX/fromY to toSelector, toX/toY, or dx/dy), mousedown, mousemove, mouseup (any unclosed mousedown auto-releases when browser_act returns unless keepPressed: true), scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt), upload (inject local file paths into an <input type="file"> directly or via clicking an upload trigger button without triggering an OS dialog).',
+    description: 'Execute one or a batch of browser actions on this session\'s page in a single call (works on both built-in Playwright tabs and external Chrome relay tabs; ideal for PTC mode). Locator priority: ALWAYS prefer semantic locators — selector (from browser_snapshot items[].selector), text (+ exact), or role+name — and use raw x/y coordinates ONLY as a last resort (e.g. canvas, icon-only controls, or after semantic locators fail). Coordinate space: all x/y/fromX/fromY/toX/toY values MUST be CSS viewport pixels (from browser_snapshot viewport & items[].box), NEVER raw screenshot pixel coordinates when DPR > 1 (PNG pixel dimensions may exceed CSS viewport size). Supported step actions: click, fill, select, press, hover, drag (drag splitter/slider from selector or fromX/fromY to toSelector, toX/toY, or dx/dy), mousedown, mousemove, mouseup (any unclosed mousedown auto-releases when browser_act returns unless keepPressed: true), scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt), upload (inject local file paths into an <input type="file"> directly or via clicking an upload trigger button without triggering an OS dialog).',
     timeoutMs: 60000,
     parameters: {
       steps: {
         type: 'array',
         required: true,
-        description: 'Ordered list of step objects, e.g. [{action:"click", selector:"#btn"}, {action:"drag", selector:".resizer", dx:120}, {action:"text", selector:".card"}].',
+        description: 'Ordered list of step objects, e.g. [{action:"click", selector:"#btn"}, {action:"click", text:"Submit", exact:true}, {action:"drag", selector:".resizer", dx:120}, {action:"text", selector:".card"}].',
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
             action: { type: 'string', required: true, description: 'click | fill | select | press | hover | drag | mousedown | mousemove | mouseup | scroll | wait | box | text | dialog | upload' },
-            selector: { type: 'string', description: 'CSS or Playwright selector (supports :has(), :text-is(); can be combined with text/exact to filter by text; also works with action="scroll" for a nested container).' },
+            selector: { type: 'string', description: 'CSS or Playwright selector (prefer items[].selector from browser_snapshot; :has()/:text-is() work on built-in tabs while external relay tabs use standard CSS; can be combined with text/exact to filter by text; also works with action="scroll" for a nested container).' },
             role: { type: 'string', description: 'ARIA role for getByRole.' },
             name: { type: 'string', description: 'Accessible name paired with role.' },
-            text: { type: 'string', description: 'Text for getByText (or combined with selector/role as a text filter).' },
+            text: { type: 'string', description: 'Visible text locator (preferred when selector is generic or on external relay tabs; can be combined with selector/role as a text filter).' },
             exact: { type: 'boolean', description: 'Exact text match when using text locator or selector+text filter.' },
             value: { type: 'string', description: 'Input text for fill, or option value for select.' },
             label: { type: 'string', description: 'Option label text for action="select".' },
@@ -773,15 +858,15 @@ export function apply(ctx, config = {}) {
             toY: { type: 'number', description: 'Target Y coordinate for drag, mousemove, or mouseup.' },
             toSelector: { type: 'string', description: 'Target element selector for action="drag".' },
             steps: { type: 'number', description: 'Interpolation step count for drag (default 12) or mousemove (default 8).' },
-            x: { type: 'number', description: 'Optional viewport X coordinate for click, hover, mousedown, mousemove, mouseup, or drag.' },
-            y: { type: 'number', description: 'Optional viewport Y coordinate for click, hover, mousedown, mousemove, mouseup, or drag.' },
+            x: { type: 'number', description: 'Last-resort CSS viewport X coordinate (NOT screenshot physical pixel X when DPR > 1) for click, hover, mousedown, mousemove, mouseup, or drag.' },
+            y: { type: 'number', description: 'Last-resort CSS viewport Y coordinate (NOT screenshot physical pixel Y when DPR > 1) for click, hover, mousedown, mousemove, mouseup, or drag.' },
             timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 1000, or 4500 for action="wait").' },
             stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Only set false for probing optional elements, paired with short timeoutMs.' }
           }
         }
       }
     },
-    output: jsonOutput,
+    output: actOutput,
     execute: async (args, exec) => {
       return cleanJson(await manager.act(sessionIdOf(exec && exec.agent), args.steps))
     }
@@ -789,7 +874,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_screenshot',
-    description: 'Capture a PNG screenshot of this session\'s current page in the DSH AI browser, return its saved file path, and attach the image directly when the current model supports vision (no extra read_image call needed).',
+    description: 'Capture a PNG screenshot of this session\'s current page in the DSH AI browser, return its saved file path, and attach the image directly when the current model supports vision (no extra read_image call needed). Note: on high-DPI displays (DPR > 1), PNG pixel dimensions may exceed CSS viewport size — never pass raw screenshot pixel coordinates directly into browser_act.',
     timeoutMs: 20000,
     parameters: {
       fullPage: { type: 'boolean', description: 'Capture full scrollable page instead of viewport only.' },

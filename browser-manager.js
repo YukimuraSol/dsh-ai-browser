@@ -530,11 +530,9 @@ export class BrowserManager {
     if (s.sidebarDefaultOpen !== true && !opts.forceReplay) return
     if (openTabs.length === 0) return
     const focusTs = (s.aiControlledPageId ? openTabs.find((t) => t.pageId === s.aiControlledPageId) : null) || openTabs[openTabs.length - 1]
+    const preferredPageId = focusTs ? focusTs.pageId : ''
     for (const ts of openTabs) {
-      try { client.send({ type: 'auto-open', sessionId: sid, pageId: ts.pageId }) } catch {}
-    }
-    if (focusTs) {
-      try { client.send({ type: 'focus-tab', sessionId: sid, pageId: focusTs.pageId }) } catch {}
+      try { client.send({ type: 'auto-open', sessionId: sid, pageId: ts.pageId, replay: true, preferredPageId }) } catch {}
     }
   }
 
@@ -3347,12 +3345,26 @@ export class BrowserManager {
     })
     if (data && data.url) ts.savedUrl = data.url
     if (data && data.title) ts.lastTitle = data.title
+    const rawItems = Array.isArray(data && data.items)
+      ? data.items
+      : (Array.isArray(data && data.elements) ? data.elements : [])
+    const items = rawItems.map((it) => {
+      if (!it || typeof it !== 'object') return it
+      const b = it.box
+      if (b && typeof b === 'object' && (b.w === undefined || b.h === undefined) && (b.width !== undefined || b.height !== undefined)) {
+        const { width, height, ...restBox } = b
+        return { ...it, box: { ...restBox, w: b.w ?? width, h: b.h ?? height } }
+      }
+      return it
+    })
     const out = {
       source: 'external',
       pageId: ts.pageId,
       ...data,
+      items,
       viewport: { ...(ts.extViewport || { width: 1280, height: 800 }), mode: 'external' }
     }
+    delete out.elements
     if (opts.includeScreenshot && data && data.screenshotBase64) {
       mkdirSync(this.shotsDir, { recursive: true })
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')

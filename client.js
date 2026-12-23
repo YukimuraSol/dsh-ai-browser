@@ -277,6 +277,36 @@ window.__ModuleLoader__.load({
       return typeof window !== 'undefined' && !!window.__dshPageBlock;
     }
 
+    var pickSeatMap = Object.create(null);
+    var pickCtxRef = { ctx: null };
+
+    function tryInsertNativeElementChip(token, tag, sessionId) {
+      var sid = sessionId ? String(sessionId) : '';
+      if (!sid) return false;
+      var seat = pickSeatMap[sid];
+      var actions = seat && seat.actions ? seat.actions : null;
+      var span = (actions && typeof actions.captureInsertion === 'function') ? actions.captureInsertion() : null;
+      var hostCtx = pickCtxRef.ctx;
+      if (!span || !hostCtx || typeof hostCtx.get !== 'function') return false;
+      var sessions = null;
+      try { sessions = hostCtx.get('sessions'); } catch (e) { sessions = null; }
+      var actx = (sessions && typeof sessions.scope === 'function') ? sessions.scope(sid) : undefined;
+      if (!actx || typeof actx.bail !== 'function') return false;
+      try {
+        return actx.bail(actx, 'slash/input-insert-reference', {
+          reference: {
+            source: 'element',
+            ref: String(token),
+            label: tag || '<element>',
+            clipboardText: String(token)
+          },
+          span: span
+        }) === true;
+      } catch (e) {
+        return false;
+      }
+    }
+
     function findChatComposer() {
       if (typeof document === 'undefined') return null;
       var list = document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]');
@@ -303,14 +333,21 @@ window.__ModuleLoader__.load({
       return best;
     }
 
-    function insertElementTokenIntoComposer(token, tag) {
+    function insertElementTokenIntoComposer(token, tag, sessionId) {
       if (!token) return false;
+      var label = tag || '<element>';
+      // 1) Primary path: DSH native slash/input-insert-reference chip insertion
+      if (tryInsertNativeElementChip(token, label, sessionId)) {
+        return true;
+      }
+      // 2) Compatibility hook if dsh-ui-block exposes insertElementToken
       if (typeof window !== 'undefined' && window.__dshPageBlock && typeof window.__dshPageBlock.insertElementToken === 'function') {
         try {
-          window.__dshPageBlock.insertElementToken(token, tag || '<element>');
+          window.__dshPageBlock.insertElementToken(token, label);
           return true;
         } catch (e) {}
       }
+      // 3) DOM fallback
       var el = findChatComposer();
       if (!el) return false;
       try {
@@ -341,24 +378,66 @@ window.__ModuleLoader__.load({
         var curText = String(el.textContent || '');
         var needSpace = curText.length > 0 && !/\s$/.test(curText);
         var ceInsert = (needSpace ? ' ' : '') + String(token) + ' ';
+        var range = null;
         if (typeof window.getSelection === 'function' && typeof document.createRange === 'function') {
           var sel = window.getSelection();
-          if (sel && (!sel.rangeCount || !el.contains(sel.anchorNode))) {
-            var range = document.createRange();
-            range.selectNodeContents(el);
-            range.collapse(false);
-            sel.removeAllRanges();
-            sel.addRange(range);
+          if (sel) {
+            if (!sel.rangeCount || !el.contains(sel.anchorNode)) {
+              range = document.createRange();
+              range.selectNodeContents(el);
+              range.collapse(false);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            } else {
+              range = sel.getRangeAt(0);
+            }
           }
         }
-        var okExec = false;
-        if (typeof document.execCommand === 'function') {
-          try { okExec = !!document.execCommand('insertText', false, ceInsert); } catch (e) {}
+        var isMultiline = ceInsert.indexOf('\n') !== -1;
+        var beforeLen = curText.length;
+        // Prefer synthetic paste ClipboardEvent so TipTap/ProseMirror inserts multi-line token atomically without scrambling line order.
+        var pasted = false;
+        if (typeof ClipboardEvent === 'function' && typeof DataTransfer === 'function') {
+          try {
+            var dt = new DataTransfer();
+            dt.setData('text/plain', ceInsert);
+            var pasteEvt = new ClipboardEvent('paste', {
+              bubbles: true,
+              cancelable: true,
+              clipboardData: dt
+            });
+            el.dispatchEvent(pasteEvt);
+            var afterLen = String(el.textContent || '').length;
+            if (pasteEvt.defaultPrevented || afterLen !== beforeLen) {
+              pasted = true;
+            }
+          } catch (e) {}
         }
-        if (!okExec) {
-          el.textContent = curText + ceInsert;
-          el.dispatchEvent(new Event('input', { bubbles: true }));
+        if (pasted) return true;
+        // Safe fallback: never call execCommand('insertText') on multi-line token containing '\n'
+        if (!isMultiline && typeof document.execCommand === 'function') {
+          try {
+            if (document.execCommand('insertText', false, ceInsert)) return true;
+          } catch (e) {}
         }
+        if (range && typeof document.createTextNode === 'function') {
+          try {
+            range.deleteContents();
+            var node = document.createTextNode(ceInsert);
+            range.insertNode(node);
+            range.setStartAfter(node);
+            range.collapse(true);
+            var selAfter = window.getSelection();
+            if (selAfter) {
+              selAfter.removeAllRanges();
+              selAfter.addRange(range);
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            return true;
+          } catch (e) {}
+        }
+        el.textContent = curText + ceInsert;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
         return true;
       } catch (e) {
         return false;
@@ -766,7 +845,7 @@ window.__ModuleLoader__.load({
               }
             } else if (msg.type === 'pick_result') {
               if (msg.token && hasUiBlockHook()) {
-                insertElementTokenIntoComposer(msg.token, msg.tag || '<element>');
+                insertElementTokenIntoComposer(msg.token, msg.tag || '<element>', sessionId);
               }
             } else if (msg.type === 'error') {
               var errText = String(msg.message || 'error');
@@ -2444,6 +2523,46 @@ window.__ModuleLoader__.load({
         var activeSidRef = { fn: null };
         var bindSrRef = { fn: null };
         attachExtensionSettings(ctx);
+        pickCtxRef.ctx = ctx;
+        // Headless seat on conversation.input.overlay: caches per-session inputActions
+        // (captureInsertion) so pick_result inserts native element chips without touching DOM text.
+        function AiBrowserPickSeat(seatProps) {
+          var sid = seatProps && seatProps.sessionId ? String(seatProps.sessionId) : '';
+          var actions = seatProps && seatProps.inputActions ? seatProps.inputActions : null;
+          useEffect(function () {
+            if (!sid) return;
+            pickSeatMap[sid] = { sessionId: sid, actions: actions };
+            return function () {
+              if (pickSeatMap[sid] && pickSeatMap[sid].actions === actions) {
+                delete pickSeatMap[sid];
+              }
+            };
+          }, [sid, actions]);
+          if (sid) {
+            pickSeatMap[sid] = { sessionId: sid, actions: actions };
+          }
+          return null;
+        }
+        var pickSeatRegistered = false;
+        function mountPickSeat(subCtx) {
+          if (pickSeatRegistered) return;
+          var slotsSvc = subCtx && typeof subCtx.get === 'function' ? subCtx.get('slots') : (subCtx && subCtx.slots);
+          if (!slotsSvc || typeof slotsSvc.inject !== 'function' || typeof slotsSvc.register !== 'function') return;
+          pickSeatRegistered = true;
+          subCtx.effect(function () {
+            return slotsSvc.inject('conversation.input.overlay', function () {
+              return slotsSvc.register({
+                name: 'conversation.input.overlay',
+                id: 'dsh-ai-browser-picker',
+                order: 7
+              }, AiBrowserPickSeat);
+            });
+          }, 'dsh-ai-browser: pick overlay seat');
+        }
+        mountPickSeat(ctx);
+        if (!pickSeatRegistered && ctx && typeof ctx.inject === 'function') {
+          ctx.inject(['slots'], function (subCtx) { mountPickSeat(subCtx); });
+        }
         // 2026-12-16: 整页刷新 / 跳转离开 DSH 页面时，浏览器会卸载页面里已打开的侧栏标签页，
         // 卸载走的也是 onClose；那不该被当成「用户点了 ×」，否则每次刷新都会销毁接管页并
         // 给 AI 注入一条「标签页已被用户关闭」。pagehide / beforeunload 先立标记，
@@ -2657,6 +2776,20 @@ window.__ModuleLoader__.load({
             return null;
           }
 
+          function hasNonBrowserOpenTabInSession(sid) {
+            try {
+              var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+              var rows = sr && sr.openTabs && typeof sr.openTabs.getSnapshot === 'function' ? sr.openTabs.getSnapshot() : [];
+              for (var i = 0; i < rows.length; i++) {
+                var row = rows[i];
+                if (!row || String(row.sessionId || '') !== String(sid)) continue;
+                var parsed = parseResourceAddress(row.contentId);
+                if (!parsed || !parsed.pageId) return true;
+              }
+            } catch (e) {}
+            return false;
+          }
+
           function runAction(act, attempt) {
             if (disposed) return;
             var curSid = currentActiveSessionId();
@@ -2669,6 +2802,23 @@ window.__ModuleLoader__.load({
                 var sr = srRef.sr || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
                 var addr = makeResourceAddress(act.sessionId, act.pageId);
                 if (act.type === 'auto-open' || act.type === 'focus-tab') {
+                  if (act.replay) {
+                    if (act.type === 'focus-tab') {
+                      pendingActions = pendingActions.filter(function (x) { return x !== act; });
+                      return;
+                    }
+                    // Replay must never steal focus from an existing tab (e.g. a document tab).
+                    if (findResourceTab(act.sessionId, act.pageId)) {
+                      pendingActions = pendingActions.filter(function (x) { return x !== act; });
+                      return;
+                    }
+                    // Native sidebarRight.openResource has no non-focusing option (revealIfOpened:false permits duplicates).
+                    // If this session already has any non-browser tab open, skip silent open rather than stealing focus.
+                    if (hasNonBrowserOpenTabInSession(act.sessionId)) {
+                      pendingActions = pendingActions.filter(function (x) { return x !== act; });
+                      return;
+                    }
+                  }
                   if (resourceTypeReady && sr && (typeof sr.openResource === 'function' || typeof sr.openResourceIn === 'function')) {
                     if (cur2 === act.sessionId && typeof sr.openResource === 'function') {
                       sr.openResource(addr, { revealIfOpened: true });
@@ -2684,7 +2834,7 @@ window.__ModuleLoader__.load({
                   } else {
                     var svc = bsRef.svc || (typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null);
                     if (svc && typeof svc.openTab === 'function') {
-                      svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: true, meta: { pageId: act.pageId } }, { sessionId: act.sessionId });
+                      svc.openTab({ type: 'ai-browser', title: 'AI 浏览器', reveal: !act.replay, meta: { pageId: act.pageId } }, { sessionId: act.sessionId });
                     } else {
                       throw new Error('sidebar not ready');
                     }
@@ -2884,10 +3034,16 @@ window.__ModuleLoader__.load({
                 return;
               }
               if (msg.type === 'auto-open' || msg.type === 'focus-tab' || msg.type === 'close-tab') {
-                if (msg.type === 'auto-open' && String(msg.sessionId) === trackedSid) {
+                if (msg.type === 'auto-open' && !msg.replay && String(msg.sessionId) === trackedSid) {
                   autoOpenGraceUntil = Date.now() + 1000;
                 }
-                var act = { type: msg.type, sessionId: String(msg.sessionId), pageId: String(msg.pageId || '') };
+                var act = {
+                  type: msg.type,
+                  sessionId: String(msg.sessionId),
+                  pageId: String(msg.pageId || ''),
+                  replay: !!msg.replay,
+                  preferredPageId: msg.preferredPageId ? String(msg.preferredPageId) : ''
+                };
                 pendingActions.push(act);
                 runAction(act, 0);
               }

@@ -640,7 +640,76 @@ async function run() {
     mockWin.__dshPageBlock.insertElementToken = (t) => { directToken = t }
     assert.equal(exportsObj.insertElementTokenIntoComposer('element«DOM Path: #v2»', '<button>'), true)
     assert.equal(directToken, 'element«DOM Path: #v2»')
-    console.log('[PASS] 10. client.js hasUiBlockHook & composer textarea fallback verified')
+
+    // Regression: client.js must register conversation.input.overlay seat, use slash/input-insert-reference
+    // as primary path, and use ClipboardEvent('paste') fallback without calling execCommand('insertText') on multiline contenteditable.
+    assert.ok(clientSrc.includes("slotsSvc.inject('conversation.input.overlay'"), 'client.js must inject conversation.input.overlay seat')
+    assert.ok(clientSrc.includes("'slash/input-insert-reference'"), 'client.js must emit slash/input-insert-reference')
+    assert.ok(clientSrc.includes("new ClipboardEvent('paste'"), 'client.js must use ClipboardEvent paste fallback for contenteditable')
+    assert.ok(clientSrc.includes('!isMultiline && typeof document.execCommand'), 'client.js must guard execCommand insertText against multiline tokens')
+
+    // Behavioral test: multiline contenteditable fallback dispatches paste ClipboardEvent and skips execCommand('insertText')
+    const multilineToken = 'element«DOM Path: body > div\nPosition: top=10px, left=20px\nHTML Element: <div>hi</div>»'
+    let pasteDispatched = false
+    let pastedText = ''
+    let execCalled = false
+    const fakeCe = {
+      tagName: 'DIV',
+      textContent: '前缀',
+      disabled: false,
+      readOnly: false,
+      classList: { contains: () => false },
+      getAttribute: (k) => (k === 'role' ? 'textbox' : k === 'contenteditable' ? 'true' : null),
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 520, height: 64, bottom: 780 }),
+      focus: () => {},
+      contains: () => true,
+      dispatchEvent: (ev) => {
+        if (ev && ev.type === 'paste') {
+          pasteDispatched = true
+          pastedText = ev.clipboardData ? ev.clipboardData.getData('text/plain') : ''
+          fakeCe.textContent += pastedText
+        }
+      }
+    }
+    class FakeDataTransfer {
+      constructor() { this._map = new Map() }
+      setData(k, v) { this._map.set(k, String(v)) }
+      getData(k) { return this._map.get(k) || '' }
+    }
+    class FakeClipboardEvent {
+      constructor(type, init) {
+        this.type = type
+        this.bubbles = !!(init && init.bubbles)
+        this.cancelable = !!(init && init.cancelable)
+        this.clipboardData = init && init.clipboardData
+        this.defaultPrevented = false
+      }
+    }
+    const mockWinCe = {
+      __dshPageBlock: { version: '0.2.3' },
+      HTMLTextAreaElement: FakeTextArea,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      getSelection: () => null
+    }
+    const mockDocCe = {
+      activeElement: fakeCe,
+      querySelectorAll: () => [fakeCe],
+      execCommand: () => { execCalled = true; return true }
+    }
+    const ceExports = new Function('window', 'document', 'Event', 'ClipboardEvent', 'DataTransfer', `${snippet}\nreturn { insertElementTokenIntoComposer }`)(
+      mockWinCe,
+      mockDocCe,
+      class FakeEvent { constructor(t, o) { this.type = t; this.bubbles = !!(o && o.bubbles) } },
+      FakeClipboardEvent,
+      FakeDataTransfer
+    )
+    assert.equal(ceExports.insertElementTokenIntoComposer(multilineToken, '<div>'), true)
+    assert.equal(pasteDispatched, true, 'multiline contenteditable fallback must dispatch paste ClipboardEvent')
+    assert.equal(execCalled, false, 'multiline contenteditable fallback must NOT call execCommand(insertText)')
+    assert.equal(pastedText, ' ' + multilineToken + ' ', 'pasted text must preserve exact multiline order')
+
+    console.log('[PASS] 10. client.js hasUiBlockHook, native slash/input-insert-reference & paste fallback verified')
   }
 
   // --------------------------------------------------------------------------
@@ -841,6 +910,57 @@ async function run() {
       await extSw.close()
     }
     console.log('[PASS] 12. target="builtin" switch from external tab + onAttached screencast restart verified')
+  }
+
+  // --------------------------------------------------------------------------
+  // 13. replaySessionToControlClient emits replay:true (no focus-tab);
+  //     live notifyAutoOpen/notifyFocusTab omit replay; client.js guards replay
+  // --------------------------------------------------------------------------
+  {
+    const rSid = 'sess-replay-guard'
+    const rSession = manager._getSession(rSid)
+    rSession.sidebarDefaultOpen = true
+    const t1 = manager._newTabState(rSession, 'p_r1', { source: 'builtin' })
+    const t2 = manager._newTabState(rSession, 'p_r2', { source: 'builtin' })
+    t1.sidebarOpen = true
+    t2.sidebarOpen = true
+    rSession.aiControlledPageId = 'p_r1'
+
+    const replayed = []
+    const fakeCtrl = { sessionId: rSid, send: (m) => replayed.push(m) }
+    manager.replaySessionToControlClient(fakeCtrl, rSid)
+    assert.equal(replayed[0].type, 'sync-tabs', 'first replay event must be sync-tabs')
+    const replayOpens = replayed.filter((m) => m.type === 'auto-open')
+    const replayFocus = replayed.filter((m) => m.type === 'focus-tab')
+    assert.equal(replayOpens.length, 2, 'replay must send auto-open for every open tab')
+    assert.equal(replayFocus.length, 0, 'replay must NOT unconditionally send focus-tab')
+    for (const ev of replayOpens) {
+      assert.equal(ev.replay, true, 'replay auto-open must carry replay: true')
+      assert.equal(ev.preferredPageId, 'p_r1', 'replay auto-open must carry preferredPageId')
+    }
+
+    const liveEvents = []
+    const liveCtrl = { sessionId: rSid, send: (m) => liveEvents.push(m) }
+    manager.controlClients.add(liveCtrl)
+    try {
+      manager.notifyAutoOpen(rSid, 'p_r2')
+      manager.notifyFocusTab(rSid, 'p_r2')
+    } finally {
+      manager.controlClients.delete(liveCtrl)
+    }
+    const liveOpen = liveEvents.find((m) => m.type === 'auto-open')
+    const liveFocus = liveEvents.find((m) => m.type === 'focus-tab')
+    assert.ok(liveOpen && !liveOpen.replay, 'live notifyAutoOpen must NOT set replay: true')
+    assert.ok(liveFocus && !liveFocus.replay, 'live notifyFocusTab must NOT set replay: true')
+
+    const __dir = dirname(fileURLToPath(import.meta.url))
+    const clientSrc = readFileSync(join(__dir, 'client.js'), 'utf8')
+    assert.ok(clientSrc.includes('replay: !!msg.replay'), 'client.js must propagate msg.replay onto act')
+    assert.ok(clientSrc.includes('if (act.replay)'), 'client.js runAction must branch on act.replay')
+    assert.ok(clientSrc.includes('hasNonBrowserOpenTabInSession(act.sessionId)'), 'client.js must guard replay when non-browser tabs exist')
+    assert.ok(clientSrc.includes("if (msg.type === 'auto-open' && !msg.replay &&"), 'client.js must not arm autoOpenGraceUntil on replay')
+    assert.ok(clientSrc.includes('reveal: !act.replay'), 'client.js betterSidebar fallback must pass reveal: !act.replay')
+    console.log('[PASS] 13. Replay vs live separation (replay:true, no replay focus-tab, client non-focus-stealing guards) verified')
   }
 
   // Cleanup
