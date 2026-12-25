@@ -820,7 +820,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_act',
-    description: 'Execute one or a batch of browser actions on this session\'s page in a single call (works on both built-in Playwright tabs and external Chrome relay tabs; ideal for PTC mode). Locator priority: ALWAYS prefer semantic locators — selector (from browser_snapshot items[].selector), text (+ exact), or role+name — and use raw x/y coordinates ONLY as a last resort (e.g. canvas, icon-only controls, or after semantic locators fail). Coordinate space: all x/y/fromX/fromY/toX/toY values MUST be CSS viewport pixels (from browser_snapshot viewport & items[].box), NEVER raw screenshot pixel coordinates when DPR > 1 (PNG pixel dimensions may exceed CSS viewport size). Supported step actions: click, fill, select, press, hover, drag (drag splitter/slider from selector or fromX/fromY to toSelector, toX/toY, or dx/dy), mousedown, mousemove, mouseup (any unclosed mousedown auto-releases when browser_act returns unless keepPressed: true), scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt), upload (inject local file paths into an <input type="file"> directly or via clicking an upload trigger button without triggering an OS dialog).',
+    description: 'Execute one or a batch of browser actions on this session\'s page in a single call (works on both built-in Playwright tabs and external Chrome relay tabs; ideal for PTC mode). Locator priority: ALWAYS prefer semantic locators — selector (from browser_snapshot items[].selector), text (+ exact), or role+name — and use raw x/y coordinates ONLY as a last resort (e.g. canvas, icon-only controls, or after semantic locators fail). Coordinate space: all x/y/fromX/fromY/toX/toY values MUST be CSS viewport pixels (from browser_snapshot viewport & items[].box), NEVER raw screenshot pixel coordinates when DPR > 1 (PNG pixel dimensions may exceed CSS viewport size). Scroll uses CSS pixels (try dy:500, not wheel ticks). External selectors must be standard CSS. Use insertText with explicit text at the caret, fill with value to replace. Supported step actions: click, fill, insertText, select, press, hover, drag (drag splitter/slider from selector or fromX/fromY to toSelector, toX/toY, or dx/dy), mousedown, mousemove, mouseup (any unclosed mousedown auto-releases when browser_act returns unless keepPressed: true), scroll, wait (supports selector/role/text to wait for an element, or ms for delay), box, text, dialog (pre-arm next native alert/confirm/prompt), upload (inject local file paths into an <input type="file"> directly or via clicking an upload trigger button without triggering an OS dialog).',
     timeoutMs: 60000,
     parameters: {
       steps: {
@@ -831,20 +831,21 @@ export function apply(ctx, config = {}) {
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { type: 'string', required: true, description: 'click | fill | select | press | hover | drag | mousedown | mousemove | mouseup | scroll | wait | box | text | dialog | upload' },
+            action: { type: 'string', required: true, description: 'click | fill | insertText (aliases paste, typeText) | select | press | hover | drag | mousedown | mousemove | mouseup | scroll | wait | box | text | dialog | upload' },
             selector: { type: 'string', description: 'CSS or Playwright selector (prefer items[].selector from browser_snapshot; :has()/:text-is() work on built-in tabs while external relay tabs use standard CSS; can be combined with text/exact to filter by text; also works with action="scroll" for a nested container).' },
             role: { type: 'string', description: 'ARIA role for getByRole.' },
             name: { type: 'string', description: 'Accessible name paired with role.' },
             text: { type: 'string', description: 'Visible text locator (preferred when selector is generic or on external relay tabs; can be combined with selector/role as a text filter).' },
             exact: { type: 'boolean', description: 'Exact text match when using text locator or selector+text filter.' },
-            value: { type: 'string', description: 'Input text for fill, or option value for select.' },
+            value: { type: 'string', description: 'Input text for fill or insertText, or option value for select.' },
             label: { type: 'string', description: 'Option label text for action="select".' },
             index: { type: 'number', description: '0-based option index for action="select".' },
             all: { type: 'boolean', description: 'For action="text": true to return texts[] of all matching visible elements (returns [] immediately if none match).' },
             maxChars: { type: 'number', description: 'For action="text": max characters per item (default 1500, max 8000).' },
             key: { type: 'string', description: 'Key name or combo for press (e.g. Enter, Escape, Control+v).' },
             dx: { type: 'number', description: 'Horizontal delta for scroll, drag, or mousemove.' },
-            dy: { type: 'number', description: 'Vertical delta for scroll, drag, or mousemove.' },
+            wheel: { type: 'boolean', description: 'External scroll without selector: use native wheel events for custom controls. Check moved=false before retrying DOM scroll.' },
+            dy: { type: 'number', description: 'Vertical delta in CSS pixels (scroll down 500, up -500).' },
             ms: { type: 'number', description: 'Delay milliseconds for wait (omit when waiting on selector/role/text).' },
             accept: { type: 'boolean', description: 'For action="dialog": true to accept/OK (default), false to dismiss/Cancel.' },
             promptText: { type: 'string', description: 'For action="dialog": text to enter into a prompt() dialog.' },
@@ -860,7 +861,7 @@ export function apply(ctx, config = {}) {
             steps: { type: 'number', description: 'Interpolation step count for drag (default 12) or mousemove (default 8).' },
             x: { type: 'number', description: 'Last-resort CSS viewport X coordinate (NOT screenshot physical pixel X when DPR > 1) for click, hover, mousedown, mousemove, mouseup, or drag.' },
             y: { type: 'number', description: 'Last-resort CSS viewport Y coordinate (NOT screenshot physical pixel Y when DPR > 1) for click, hover, mousedown, mousemove, mouseup, or drag.' },
-            timeoutMs: { type: 'number', description: 'Per-step timeout in ms (default 1000, or 4500 for action="wait").' },
+            timeoutMs: { type: 'number', description: 'External scroll after attachment: 300–10000 ms, default 3000. Built-in locator timeout in ms (default 1000, or 4500 for action="wait").' },
             stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Only set false for probing optional elements, paired with short timeoutMs.' }
           }
         }

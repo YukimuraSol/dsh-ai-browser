@@ -2396,6 +2396,15 @@ export class BrowserManager {
     if (!ctrlTs) {
       return { ok: false, message: NO_AI_CONTROL_MESSAGE }
     }
+    steps = steps.map(step => {
+      if (!['paste', 'typeText', 'insertText'].includes(step?.action)) return step
+      const text = step.text ?? step.value
+      if (typeof text !== 'string') throw new Error('insertText requires explicit text or value; use press Control+v for clipboard paste')
+      if (!step.selector && (step.role || step.name || step.x != null || step.y != null)) {
+        throw new Error('insertText takes a CSS selector or the focused element. Use click first for other targets.')
+      }
+      return { ...step, action: 'insertText', text }
+    })
     if (ctrlTs.source === 'external') {
       return this._withAiLock(sessionId, `act (${steps.length} steps)`, (s) => this._externalAct(s, ctrlTs, steps))
     }
@@ -2561,9 +2570,19 @@ export class BrowserManager {
             }
             await this.emitCursor(sessionId, endX, endY, 'browser_act · 拖拽完成', false, 0, 'pointer')
             results.push({ index: i, action, ok: true, from: { x: Math.round(start.x), y: Math.round(start.y) }, to: { x: Math.round(endX), y: Math.round(endY) }, ms: Date.now() - t0 })
+          } else if (action === 'insertText') {
+            if (step.selector) {
+              const loc = page.locator(step.selector).first()
+              await loc.focus({ timeout })
+              if (!await loc.evaluate(el => el.ownerDocument.activeElement === el, undefined, { timeout })) {
+                throw new Error('insertText target could not receive focus')
+              }
+            }
+            await page.keyboard.insertText(step.text)
+            results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'scroll') {
             const dx = Number(step.dx) || 0
-            const dy = Number(step.dy) || 400
+            const dy = step.dy == null ? (dx ? 0 : 400) : Number(step.dy) || 0
             await this.emitCursor(sessionId, this.viewport.width * 0.5, this.viewport.height * 0.5, dy >= 0 ? 'browser_act · 向下滚动' : 'browser_act · 向上滚动', false, glideMs, 'pointer')
             if (step.selector) {
               await page.locator(step.selector).first().evaluate((el, d) => el.scrollBy(d.dx, d.dy), { dx, dy })
@@ -3477,7 +3496,7 @@ export class BrowserManager {
       lastRes = r
       if (r && Array.isArray(r.results)) {
         for (let k = 0; k < r.results.length; k++) {
-          allResults.push({ ...r.results[k], index: batchStepOffset + k })
+          allResults.push({ ...r.results[k], ...(pendingBatch[k]?.action === 'paste_text' ? { action: 'insertText' } : {}), index: batchStepOffset + k })
         }
       }
       batchStepOffset += pendingBatch.length
@@ -3495,6 +3514,10 @@ export class BrowserManager {
           return abs
         })
         pendingBatch.push({ ...step, files: resolvedPaths })
+        continue
+      }
+      if (step?.action === 'insertText') {
+        pendingBatch.push({ ...step, action: 'paste_text' })
         continue
       }
       if (step && step.action === 'press' && this._isPasteComboKey(step.key)) {

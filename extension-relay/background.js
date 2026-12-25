@@ -730,6 +730,60 @@ function emitAiCursor(tabId, payload) {
   })
 }
 
+// Serialized into the page. Only the provided selector or the element under the pointer is targeted.
+function scrollInPage({ selector, x, y, dx, dy, wheel }) {
+  const px = x ?? Math.floor(innerWidth / 2)
+  const py = y ?? Math.floor(innerHeight / 2)
+  let el = selector ? document.querySelector(selector) : document.elementFromPoint(px, py)
+  if (!el) throw new Error(selector ? 'Scroll selector not found' : 'Scroll point outside viewport')
+  if (!selector) {
+    if (wheel || el.tagName === 'IFRAME' || el.tagName === 'CANVAS') return { wheel: true, x: px, y: py }
+    const canMove = (pos, max, delta) => delta < 0 ? pos > 0 : delta > 0 && pos < max - 0.5
+    while (el && el !== document.scrollingElement) {
+      const style = getComputedStyle(el)
+      if ((/auto|scroll/.test(style.overflowY) && canMove(el.scrollTop, el.scrollHeight - el.clientHeight, dy)) ||
+          (/auto|scroll/.test(style.overflowX) && canMove(el.scrollLeft, el.scrollWidth - el.clientWidth, dx))) break
+      el = el.parentElement
+    }
+    el ||= document.scrollingElement
+  }
+  const left = el.scrollLeft, top = el.scrollTop
+  el.scrollBy({ left: dx, top: dy, behavior: 'instant' })
+  const movedX = el.scrollLeft - left, movedY = el.scrollTop - top
+  return { via: 'dom', movedX, movedY, moved: !!(movedX || movedY), x: px, y: py }
+}
+
+async function scrollExternal(tabId, step) {
+  const dx = Number(step.dx) || 0
+  const dy = step.dy == null ? (dx ? 0 : 400) : Number(step.dy) || 0
+  const point = { wheel: step.wheel === true, selector: step.selector, x: step.x, y: step.y, dx, dy }
+  const ms = Math.min(10000, Math.max(300, Number(step.timeoutMs) || 3000))
+  let timer, expired = false
+  const run = async () => {
+    const reply = await cdpSend(tabId, 'Runtime.evaluate', {
+      expression: '(' + scrollInPage.toString() + ')(' + JSON.stringify(point) + ')',
+      returnByValue: true
+    })
+    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description || reply.exceptionDetails.text)
+    const res = reply.result.value
+    if (expired) return
+    emitAiCursor(tabId, { x: res.x, y: res.y, action: 'scroll', label: 'browser_act · 滚动', ripple: false })
+    if (!res.wheel) return res
+    await cdpSend(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: res.x, y: res.y, deltaX: dx, deltaY: dy
+    })
+    return { via: 'wheel', x: res.x, y: res.y, moved: null }
+  }
+  try {
+    return await Promise.race([run(), new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true
+        reject(new Error('External scroll timed out after ' + ms + 'ms; outcome unknown. Check browser_snapshot before retrying.'))
+      }, ms)
+    })])
+  } finally { clearTimeout(timer) }
+}
+
 async function execRpcCommand(tabId, method, params = {}) {
   if (method === 'create_tab') {
     const rawUrl = String(params.url || '').trim()
@@ -1028,7 +1082,7 @@ async function execRpcCommand(tabId, method, params = {}) {
             results.push({ index: i, action, ok: true, count: files.length })
           } else if (action === 'paste_text') {
             if (step.selector) {
-              await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(String(step.selector))}); if (!el) throw new Error('Selector not found'); el.focus(); })()`)
+              await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(String(step.selector))}); if (!el) throw new Error('Selector not found'); el.focus(); if (document.activeElement !== el) throw new Error('insertText target could not receive focus'); })()`)
             }
             const text = String(step.text ?? '')
             if (text.length > 0) {
@@ -1087,34 +1141,7 @@ async function execRpcCommand(tabId, method, params = {}) {
             await cdpSend(tabId, 'Input.dispatchKeyEvent', upParams)
             results.push({ index: i, action, ok: true, key: rawKey, modifiers, ...(commands.length ? { commands } : {}) })
           } else if (action === 'scroll') {
-            const dx = Number(step.dx) || 0
-            const dy = Number(step.dy) || 0
-            let sx = null
-            let sy = null
-            const hint = String(step.selector || '').trim().slice(0, 18)
-            const scrollLabel = hint ? `browser_act · 滚动 ${hint}` : 'browser_act · 滚动'
-            if (step.selector) {
-              const pos = await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) throw new Error('Selector not found'); const r = el.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`)
-              if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-                sx = pos.x
-                sy = pos.y
-                emitAiCursor(tabId, { x: sx, y: sy, action: 'scroll', label: scrollLabel, ripple: false })
-              }
-              await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) throw new Error('Selector not found'); el.scrollBy(${dx}, ${dy}); })()`)
-            } else {
-              const cached = tabCache.get(tabId)
-              sx = Number.isFinite(Number(step.x)) ? Number(step.x) : Math.round(((cached && cached.width) || 1280) / 2)
-              sy = Number.isFinite(Number(step.y)) ? Number(step.y) : Math.round(((cached && cached.height) || 800) / 2)
-              emitAiCursor(tabId, { x: sx, y: sy, action: 'scroll', label: scrollLabel, ripple: false })
-              await cdpSend(tabId, 'Input.dispatchMouseEvent', {
-                type: 'mouseWheel',
-                x: sx,
-                y: sy,
-                deltaX: dx,
-                deltaY: dy
-              })
-            }
-            results.push({ index: i, action, ok: true, ...(sx !== null && sy !== null ? { x: Math.round(sx), y: Math.round(sy) } : {}) })
+            results.push({ index: i, action, ok: true, ...await scrollExternal(tabId, step) })
           } else if (action === 'text') {
             const sel = JSON.stringify(String(step.selector || 'body'))
             const maxChars = Math.min(8000, Math.max(50, Number(step.maxChars) || 1500))
