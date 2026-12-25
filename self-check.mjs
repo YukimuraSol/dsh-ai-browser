@@ -268,56 +268,98 @@ async function run() {
     assert.ok(Date.now() - tDis < 1500, 'Disabled click should fast-fail before timeoutMs')
     console.log('   OK P0+P1 act/snapshot improvements verified')
 
-    console.log('5. Testing multi-sidebar viewport conflict & follow->desktop degradation...')
-    await mgr.manageControl('sessionA', 'viewport', { viewport: 'follow' })
-    await mgr.setViewportMode('follow', { width: 820, height: 700 })
-    assert.equal(mgr.viewport.width, 820)
+    console.log('5. Testing multi-sidebar viewport conflict & follow size retention...')
+    const followSize = { width: 820, height: 700 }
+    const assertFollow = (openCount, sessionId = 'sessionA') => {
+      const state = mgr.getState(sessionId)
+      assert.equal(state.openSidebarCount, openCount)
+      assert.equal(state.viewportMode, 'follow')
+      assert.deepEqual(state.viewport, followSize)
+      assert.equal(state.degradedToDesktop, false)
+    }
+    await mgr.setViewportMode('follow', followSize)
+    assertFollow(2)
+    // An additional client's initial measurement must not override an initialized size.
+    await mgr.setViewportMode('follow', { width: 640, height: 520 }, { client: clientB, initOnly: true })
+    assertFollow(2)
     // Hidden client's delayed resize must not overwrite the global viewport
     mgr.setClientVisible('sessionB', clientB, false)
     const ignored = await mgr.setViewportMode('follow', { width: 640, height: 520 }, { client: clientB })
     assert.equal(ignored.ignored, 'hidden-client')
-    assert.equal(mgr.viewport.width, 820)
-    assert.equal(mgr.viewport.height, 700)
+    assert.equal(ignored.degradedToDesktop, false)
+    assertFollow(2)
     mgr.setClientVisible('sessionB', clientB, true)
-    // L1 closes tab -> keep 820x700
-    mgr.removeClient('sessionA', clientA)
-    await mgr.setSidebarClosed('sessionA', pageIdA1)
-    await new Promise((r) => setTimeout(r, 40))
-    assert.equal(mgr.viewport.width, 820)
-    assert.equal(mgr.viewportMode, 'follow')
-    // L2 also closes tab -> mode stays 'follow', effective size degrades to 1440x900 (after 150ms debounce)
-    mgr.removeClient('sessionB', clientB)
-    await mgr.setSidebarClosed('sessionB', pageIdB1)
+    // Two windows share one tab. Collapsing one changes the replay default only.
+    const mirrorA = { visible: true, send() {} }
+    assert.equal(mgr.addClient('sessionA', pageIdA1, mirrorA), pageIdA1)
+    const peerEvents = []
+    const peerControl = { sessionId: 'sessionA', send: msg => peerEvents.push(msg) }
+    mgr.addControlClient(peerControl)
+    peerEvents.length = 0
+    const closeBefore = closeTabCount
+    const originalPage = mgr._getTabState(mgr._getSession('sessionA'), pageIdA1).page
+    mgr.setSessionSidebarDefaultOpen('sessionA', false)
+    mgr.setClientVisible('sessionA', clientA, false)
+    assert.deepEqual(peerEvents, [])
+    assert.equal(closeTabCount, closeBefore)
+    assert.equal(mirrorA.visible, true)
+    const collapsed = await mgr.getStatus('sessionA')
+    assert.equal(collapsed.sidebar.visible, true)
+    assert.deepEqual(collapsed.sidebar.tabs.map(tab => tab.pageId), [pageIdA1])
+    assert.deepEqual(await originalPage.evaluate(() => ({ width: innerWidth, height: innerHeight })), followSize)
+    const replay = []
+    mgr.replaySessionToControlClient({ send: msg => replay.push(msg) }, 'sessionA')
+    assert.deepEqual(replay, [{ type: 'sync-tabs', sessionId: 'sessionA', pageIds: [pageIdA1] }])
+    assertFollow(2)
+
+    // Closing the tab from the UI destroys the page and notifies both windows.
+    const closeFromUi = { forceClose: true, notifyUi: true }
+    await mgr.setSidebarClosed('sessionA', pageIdA1, closeFromUi)
+    assert.equal(originalPage.isClosed(), true)
+    assert.deepEqual((await mgr.getStatus('sessionA')).sidebar.tabs, [])
+    assert.equal(closeTabCount, closeBefore + 1)
+    assert.deepEqual(peerEvents, [{ type: 'close-tab', sessionId: 'sessionA', pageId: pageIdA1 }])
+    mgr.removeControlClient(peerControl)
+    assertFollow(1)
+    await mgr.setSidebarClosed('sessionB', pageIdB1, closeFromUi)
+    // With no tabs left, viewport describes the manager's setting, not a live page.
+    const closed = await mgr.getStatus('sessionB')
+    assert.equal(closed.tabCount, 0)
+    assert.equal(closed.pageId, null)
+    assert.equal(closed.running, false)
+    assert.equal(closed.sidebar.open, false)
+    assert.deepEqual(closed.sidebar.tabs, [])
+    assert.deepEqual(closed.viewport, followSize)
+    assert.equal(closed.degradedToDesktop, false)
+    assertFollow(0)
+    // Catch a regression that reintroduces the previous delayed resize.
     await new Promise((r) => setTimeout(r, 220))
-    assert.equal(mgr.viewportMode, 'follow')
-    assert.equal(mgr.viewport.width, 1440)
-    assert.equal(mgr.viewport.height, 900)
-    assert.equal(mgr.getState('sessionA').degradedToDesktop, true)
-    // Background subagent auto-open marks sidebarOpen=true -> follow is NOT degraded even before user clicks in
+    assertFollow(0)
+    // A background tab counts as open even before the user visits it.
     mgr.notifyAutoOpen('subagent1')
-    await new Promise((r) => setTimeout(r, 40))
-    assert.equal(mgr.getState('subagent1').degradedToDesktop, false)
-    assert.equal(mgr.viewport.width, 820)
+    assertFollow(1, 'subagent1')
     await mgr.setSidebarClosed('subagent1')
-    await new Promise((r) => setTimeout(r, 220))
-    assert.equal(mgr.getState('sessionA').degradedToDesktop, true)
-    // Agent can still switch to mobile while all sidebars are closed, and back to follow
-    const mob = await mgr.manageControl('sessionA', 'viewport', { viewport: 'mobile' })
-    assert.equal(mob.mode, 'mobile')
-    assert.equal(mob.width, 390)
-    const fol = await mgr.manageControl('sessionA', 'viewport', { viewport: 'follow' })
-    assert.equal(fol.mode, 'follow')
-    assert.equal(fol.degradedToDesktop, true)
-    assert.equal(fol.width, 1440)
-    // Re-open L1 -> restores 820x700
+    assertFollow(0)
+    // Explicit presets still work without a sidebar and never replace followSize.
+    for (const [viewport, width, height] of [['mobile', 390, 844], ['desktop', 1440, 900], ['follow', 820, 700]]) {
+      const result = await mgr.manageControl('sessionA', 'viewport', { viewport })
+      assert.equal(result.mode, viewport)
+      assert.equal(result.openSidebarCount, 0)
+      assert.equal(result.degradedToDesktop, false)
+      assert.deepEqual({ width: result.width, height: result.height }, { width, height })
+      assert.deepEqual(mgr.getState('sessionA').viewport, { width, height })
+    }
+    assertFollow(0)
+    // A new page inherits the last measured follow size.
+    mgr.setSessionSidebarDefaultOpen('sessionA', true)
     mgr.addClient('sessionA', null, clientA)
+    assert.notEqual(clientA.pageId, pageIdA1)
     mgr.setClientVisible('sessionA', clientA, true)
-    // 单状态模型：接管权已被上一步关闭 p1 清成 null，browser_open 会另开新页；这里直接指名 clientA 的那一页。
     await mgr.open('sessionA', 'http://starfallmiracle.top:8765/', { pageId: clientA.pageId })
-    await new Promise((r) => setTimeout(r, 40))
-    assert.equal(mgr.viewport.width, 820)
-    assert.equal(mgr.viewport.height, 700)
-    console.log('   OK multi-sidebar conflict & follow degradation verified')
+    assertFollow(1)
+    const reopenedPage = mgr._getTabState(mgr._getSession('sessionA'), clientA.pageId).page
+    assert.deepEqual(await reopenedPage.evaluate(() => ({ width: innerWidth, height: innerHeight })), followSize)
+    console.log('   OK multi-sidebar conflict & follow size retention verified')
 
     console.log('6. Testing session-scoped cursor & reasoning gate...')
     cursorsA.length = 0
@@ -412,7 +454,6 @@ async function run() {
     // Resume on demand -> reloads savedUrl
     await mgr.ensureStarted('sessionA', { pageId: clientA.pageId })
     assert.ok((await mgr.getState('sessionA', clientA.pageId)).url.startsWith('data:text/html'), 'resume reloads the saved url')
-    mgr.setClientVisible('sessionA', clientA, true)
     console.log('   OK single-state AI control, tab_takeover, IME insertText, CDP error guard & auto browser detection verified (' + resolvedBrowser.source + ')')
 
     console.log('8. Testing follow-mode HiDPI screencast resolution & quality (dpr=1/q=75 vs dpr=2/q=88)...')
@@ -430,8 +471,12 @@ async function run() {
       </div>
       <div id="tick" style="margin-top:16px;font-size:12px">frame-0</div>
     </body></html>`
+    // Establish the benchmark's CSS size before starting the capture stream.
+    mgr.screencastQuality = 75
+    await mgr.setViewportMode('follow', { width: 640, height: 760 }, { dpr: 1 })
     await mgr.manageControl('sessionA', 'tab_takeover', { pageId: clientA.pageId })
     await mgr.open('sessionA', 'data:text/html,' + encodeURIComponent(sharpHtml), { pageId: clientA.pageId })
+    mgr.setClientVisible('sessionA', clientA, true)
     const waitFreshFrame = async (label) => {
       await new Promise((r) => setTimeout(r, 200))
       latestFrameBufA = null
@@ -452,8 +497,6 @@ async function run() {
       throw new Error('Timed out waiting for screencast frame: ' + label)
     }
     // Baseline: dpr=1, quality=75 (old behavior)
-    mgr.screencastQuality = 75
-    await mgr.setViewportMode('follow', { width: 640, height: 760 }, { dpr: 1, client: clientA })
     const frameDpr1 = await waitFreshFrame('dpr1-q75')
     const dim1 = parseJpegDimensions(frameDpr1)
     assert.ok(Math.abs(dim1.width - 640) <= 16 && Math.abs(dim1.height - 760) <= 16, `Expected ~640x760 at dpr=1, got ${dim1.width}x${dim1.height}`)

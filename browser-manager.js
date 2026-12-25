@@ -147,7 +147,6 @@ export class BrowserManager {
     this.followSize = { width: 960, height: 760 }
     this.dpr = clampDpr(options.dpr, 1)
     this._hasFollowSize = false
-    this._degradeTimer = null
     this.viewport = this._resolveViewport()
   }
 
@@ -306,6 +305,7 @@ export class BrowserManager {
     if (this.viewportMode === 'desktop') return { ...VIEWPORT_PRESETS.desktop }
     if (this.viewportMode === 'mobile') return { ...VIEWPORT_PRESETS.mobile }
     if (this.viewportMode === 'custom') return { ...this.viewport }
+    // Sidebar visibility never resizes a page. Keep the last measured follow size.
     return {
       width: clampInt(this.followSize.width, 180, 2560, 960),
       height: clampInt(this.followSize.height, 180, 1600, 760)
@@ -601,7 +601,6 @@ export class BrowserManager {
     } else {
       this._scheduleSuspendCheck(s, ts)
     }
-    this._scheduleSidebarViewportSync()
   }
 
   setAgentRunning(sessionId, running) {
@@ -714,10 +713,6 @@ export class BrowserManager {
   }
 
   async _syncAllSessionsViewport(opts = {}) {
-    if (this._degradeTimer) {
-      clearTimeout(this._degradeTimer)
-      this._degradeTimer = null
-    }
     const target = this._resolveViewport()
     const dpr = this._resolveDpr()
     const changed = target.width !== this.viewport.width || target.height !== this.viewport.height || !!opts.dprChanged || !!opts.modeChanged
@@ -734,11 +729,6 @@ export class BrowserManager {
       }
     }
     this.broadcastAllStates()
-  }
-
-  _scheduleSidebarViewportSync() {
-    // Collapsing/expanding the sidebar is NOT a viewport resize signal.
-    // Keep followSize unchanged until a real container resize or explicit preset switch occurs.
   }
 
   /**
@@ -770,7 +760,6 @@ export class BrowserManager {
       if (s.sidebarDefaultOpen === undefined) s.sidebarDefaultOpen = true
     }
     this._scheduleSuspendCheck(s, ts)
-    this._scheduleSidebarViewportSync()
     if (ts.lastFrame && client.visible) {
       try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
     }
@@ -789,7 +778,6 @@ export class BrowserManager {
     if (!ts) return
     ts.clients.delete(client)
     this._scheduleSuspendCheck(s, ts)
-    this._scheduleSidebarViewportSync()
     this._syncScreencast(ts).catch(() => {})
   }
 
@@ -800,7 +788,6 @@ export class BrowserManager {
     client.visible = !!visible
     if (client.visible) ts.sidebarOpen = true
     this._scheduleSuspendCheck(s, ts)
-    this._scheduleSidebarViewportSync()
     if (client.visible && ts.lastFrame) {
       try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
     }
@@ -1532,7 +1519,7 @@ export class BrowserManager {
 
   async setViewportMode(mode, customSize, opts = {}) {
     if (opts.client && opts.client.visible === false) {
-      return { ...this.viewport, mode: this.viewportMode, dpr: this._resolveDpr(), ignored: 'hidden-client' }
+      return { ...this.viewport, mode: this.viewportMode, dpr: this._resolveDpr(), degradedToDesktop: false, ignored: 'hidden-client' }
     }
     const prevMode = this.viewportMode
     if (mode === 'desktop' || mode === 'mobile' || mode === 'follow') {
@@ -1566,7 +1553,7 @@ export class BrowserManager {
       ...this.viewport,
       mode: this.viewportMode,
       dpr: this._resolveDpr(),
-      degradedToDesktop: this.viewportMode === 'follow' && this.getOpenSidebarCount() === 0
+      degradedToDesktop: false
     }
   }
 
@@ -2794,10 +2781,6 @@ export class BrowserManager {
   }
 
   async dispose() {
-    if (this._degradeTimer) {
-      clearTimeout(this._degradeTimer)
-      this._degradeTimer = null
-    }
     for (const sid of Array.from(this.sessions.keys())) {
       await this.closeSession(sid).catch(() => {})
     }
