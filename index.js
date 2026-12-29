@@ -846,12 +846,13 @@ export function apply(ctx, config = {}) {
             dx: { type: 'number', description: 'Horizontal delta for scroll, drag, or mousemove.' },
             wheel: { type: 'boolean', description: 'External scroll without selector: use native wheel events for custom controls. Check moved=false before retrying DOM scroll.' },
             dy: { type: 'number', description: 'Vertical delta in CSS pixels (scroll down 500, up -500).' },
+            state: { type: 'string', description: 'wait for visible (default), hidden, attached or detached.' },
             ms: { type: 'number', description: 'Delay milliseconds for wait (omit when waiting on selector/role/text).' },
             accept: { type: 'boolean', description: 'For action="dialog": true to accept/OK (default), false to dismiss/Cancel.' },
             promptText: { type: 'string', description: 'For action="dialog": text to enter into a prompt() dialog.' },
             files: { type: 'array', items: { type: 'string' }, description: 'For action="upload": list of local file paths to upload (pass [] to clear selection).' },
             file: { type: 'string', description: 'For action="upload": single local file path (alternative to files).' },
-            button: { type: 'string', description: 'Mouse button for mousedown/mouseup/drag: "left" (default) | "right" | "middle".' },
+            button: { type: 'string', description: 'Mouse button for click/mousedown/mouseup/drag: "left" (default) | "right" | "middle".' },
             keepPressed: { type: 'boolean', description: 'For action="mousedown": true to keep button held across browser_act calls (default false: auto-releases at end of browser_act).' },
             fromX: { type: 'number', description: 'Start X coordinate for drag.' },
             fromY: { type: 'number', description: 'Start Y coordinate for drag.' },
@@ -861,7 +862,7 @@ export function apply(ctx, config = {}) {
             steps: { type: 'number', description: 'Interpolation step count for drag (default 12) or mousemove (default 8).' },
             x: { type: 'number', description: 'Last-resort CSS viewport X coordinate (NOT screenshot physical pixel X when DPR > 1) for click, hover, mousedown, mousemove, mouseup, or drag.' },
             y: { type: 'number', description: 'Last-resort CSS viewport Y coordinate (NOT screenshot physical pixel Y when DPR > 1) for click, hover, mousedown, mousemove, mouseup, or drag.' },
-            timeoutMs: { type: 'number', description: 'External scroll after attachment: 300–10000 ms, default 3000. Built-in locator timeout in ms (default 1000, or 4500 for action="wait").' },
+            timeoutMs: { type: 'number', description: 'External scroll after attachment: 300–10000 ms, default 3000. Locator timeout in ms (default 1000, or 4500 for action="wait").' },
             stopOnError: { type: 'boolean', description: 'Default true (throws immediately on step failure). Only set false for probing optional elements, paired with short timeoutMs.' }
           }
         }
@@ -875,15 +876,22 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'browser_screenshot',
-    description: 'Capture a PNG screenshot of this session\'s current page in the DSH AI browser, return its saved file path, and attach the image directly when the current model supports vision (no extra read_image call needed). Note: on high-DPI displays (DPR > 1), PNG pixel dimensions may exceed CSS viewport size — never pass raw screenshot pixel coordinates directly into browser_act.',
+    description: 'Capture PNG (attached for vision). For precise actions use grid or preview points in browser_act CSS viewport coordinates, never raw image pixels. Marking does not interact. Recapture after page changes.',
     timeoutMs: 20000,
     parameters: {
-      fullPage: { type: 'boolean', description: 'Capture full scrollable page instead of viewport only.' },
+      grid: { type: 'boolean', description: 'Show CSS rulers and grid. Defaults on for zoom.' },
+      shotId: { type: 'string', description: 'Reuse an original viewport image from this tab without recapturing. Up to 5 min.' },
+      points: {
+        type: 'array', description: 'Up to 8 numbered crosshairs in CSS pixels, origin top left.',
+        items: { type: 'object', additionalProperties: false, properties: { x: { type: 'number', required: true }, y: { type: 'number', required: true } } }
+      },
+      zoom: { type: 'number', description: '2, 3 or 4 around one point, keeping absolute CSS labels.' },
+      fullPage: { type: 'boolean', description: 'Full scrollable page. No coordinate options.' },
       path: { type: 'string', description: 'Optional custom output PNG file path.' }
     },
     output: jsonWithOptionalImageOutput,
     execute: async (args, exec) => {
-      const res = await manager.screenshot(sessionIdOf(exec && exec.agent), { fullPage: !!args.fullPage, path: args.path })
+      const res = await manager.screenshot(sessionIdOf(exec && exec.agent), args)
       if (res && res.path) {
         const image = await attachScreenshotImage(exec, res.path)
         if (image) res.image = image

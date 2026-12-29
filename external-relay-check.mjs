@@ -444,21 +444,14 @@ async function run() {
   {
     const __dir = dirname(fileURLToPath(import.meta.url))
     const bgSrc = readFileSync(join(__dir, 'extension-relay', 'background.js'), 'utf8')
-    const clickBlockStart = bgSrc.indexOf("action === 'click' || action === 'hover'")
-    assert.ok(clickBlockStart > 0, 'must find click/hover branch in extension-relay/background.js')
-    const markerStart = 'const box = await evalInTab(tabId, `(() => {'
-    const idxStart = bgSrc.indexOf(markerStart, clickBlockStart)
-    assert.ok(idxStart > 0, 'must find click/hover evalInTab locator in extension-relay/background.js')
-    const idxEnd = bgSrc.indexOf('})()`)', idxStart)
-    assert.ok(idxEnd > idxStart, 'must find end of click/hover evalInTab locator')
-    const templateBody = bgSrc.slice(idxStart + 'const box = await evalInTab(tabId, `'.length, idxEnd + '})()'.length)
-
+    const start = bgSrc.indexOf('function locateInPage(')
+    const end = bgSrc.indexOf('async function runLocator(', start)
+    assert.ok(start >= 0 && end > start)
     function evalLocatorInMockDom({ step, action = 'click', nodes }) {
-      const code = new Function('step', 'action', 'return `' + templateBody + '`')(step, action)
-
+      const code = '(' + bgSrc.slice(start, end) + ')(' + JSON.stringify({ ...step, action }) + ')'
       const mockDocument = {
         querySelectorAll(sel) {
-          return nodes.filter((n) => n._matchesAll(sel))
+          return nodes.filter((n) => sel === '*' || n._matchesAll(sel))
         },
         elementFromPoint(x, y) {
           for (let i = nodes.length - 1; i >= 0; i--) {

@@ -657,6 +657,13 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     return
   }
   if (!enabled || !wsConnected) return
+  if (method === 'Page.javascriptDialogOpening') {
+    const d = debuggerState.get(tabId)
+    if (d?.acting || d?.dialogs?.length) {
+      handlePageDialog(tabId, d, params).catch(err => { d.dialogError = err })
+    }
+    return
+  }
   if (method === 'Page.screencastFrame' && params && params.data) {
     const d = debuggerState.get(tabId)
     if (d) {
@@ -721,6 +728,15 @@ async function evalInTab(tabId, expression) {
   return res && res.result ? res.result.value : undefined
 }
 
+// Only handle dialogs on a controlled tab during a tool call or when explicitly armed.
+async function handlePageDialog(tabId, d, params) {
+  const rule = d.dialogs?.shift()
+  const accept = rule ? rule.accept !== false : params.type === 'alert'
+  const args = { accept }
+  if (accept && params.type === 'prompt' && rule?.promptText !== undefined) args.promptText = rule.promptText
+  await cdpSend(tabId, 'Page.handleJavaScriptDialog', args)
+}
+
 function emitAiCursor(tabId, payload) {
   if (!payload || !Number.isFinite(Number(payload.x)) || !Number.isFinite(Number(payload.y))) return
   sendWs({
@@ -741,39 +757,143 @@ const MOUSE_MASK = { left: 1, right: 2, middle: 4 }
 const MOUSE_ATTACH_SETTLE_MS = 500
 
 // Serialized into the page. Do not scroll between resolving drag endpoints.
-function mousePointInPage({ selector, text, exact, role, name }) {
-  const norm = s => String(s || '').trim().replace(/\s+/g, ' ')
-  const implicit = { button: 'button', 'a[href]': 'link', 'input[type=range]': 'slider',
-    'input[type=checkbox]': 'checkbox', 'input[type=radio]': 'radio',
-    'input:not([type]),input[type=text],textarea': 'textbox', select: 'combobox' }
-  let best, area = Infinity
-  for (const el of document.querySelectorAll(selector || '*')) {
+// Serialized into the tab. Keep lookup and the operation in one evaluation so
+// a re-render cannot redirect a previously resolved index to another element.
+function locateInPage(step) {
+  const { selector, role, name, text, exact, action } = step
+  const norm = x => String(x ?? '').trim().replace(/\s+/g, ' ')
+  const matches = (v, q) => exact ? norm(v) === norm(q) : norm(v).toLowerCase().includes(norm(q).toLowerCase())
+  const implicit = {
+    'button,input:is([type=button],[type=submit],[type=reset])': 'button', 'a[href]': 'link',
+    'input[type=range]': 'slider', 'input[type=checkbox]': 'checkbox', 'input[type=radio]': 'radio',
+    'input[type=number]': 'spinbutton', 'input[type=search]': 'searchbox',
+    'input:not([type]),input:is([type=text],[type=email],[type=url],[type=tel]),textarea': 'textbox',
+    'select[multiple]': 'listbox', select: 'combobox', option: 'option', 'h1,h2,h3,h4,h5,h6': 'heading',
+    img: 'img', li: 'listitem', 'ul,ol': 'list', form: 'form', table: 'table', tr: 'row', td: 'cell'
+  }
+  const visible = el => {
+    const r = el.getBoundingClientRect()
+    return !!(r.width && r.height && !['hidden','collapse'].includes(getComputedStyle(el).visibility))
+  }
+  function accessibleName(el) {
+    const ids = el.getAttribute('aria-labelledby')
+    return (ids && ids.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')) ||
+      el.getAttribute('aria-label') || Array.from(el.labels || [], n => n.innerText).join(' ') ||
+      el.alt || el.innerText || (el.matches('input[type=button],input[type=submit],input[type=reset]') && el.value) ||
+      el.title || el.placeholder || ''
+  }
+  const click = action === 'click' || action === 'hover'
+  const interactive = 'button,a,[role="button"],[role="tab"],[role="menuitem"],input[type="button"],input[type="submit"]'
+  const modal = 'dialog[open],[role="dialog"],[aria-modal="true"],.el-dialog,.el-message-box,.ant-modal,.modal,.dialog'
+  const nodes = Array.from(document.querySelectorAll(selector || '*')).filter(el => {
     if (!selector && role) {
       const actual = el.getAttribute('role') || Object.entries(implicit).find(([sel]) => el.matches(sel))?.[1]
-      if (actual !== role) continue
-      const label = el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.innerText || el.value
-      if (name && !norm(label).toLowerCase().includes(norm(name).toLowerCase())) continue
+      if (actual !== role || (name && !matches(accessibleName(el), name))) return false
     }
-    if (text) {
-      const value = norm(el.textContent)
-      if (exact ? value !== norm(text) : !value.toLowerCase().includes(norm(text).toLowerCase())) continue
-    }
-    const r = el.getBoundingClientRect()
-    if (!r.width || !r.height || getComputedStyle(el).visibility !== 'visible') continue
-    if (r.width * r.height <= area) {
-      best = { x: r.left + r.width / 2, y: r.top + r.height / 2 }
-      area = r.width * r.height
-    }
-    if (selector || role) break
+    if (!text) return true
+    if (el.matches('script,style,noscript,head,title')) return false
+    const content = el.innerText || el.textContent || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label')
+    return matches(content, text)
+  })
+  const candidates = nodes.filter(visible)
+  if (action === 'wait') {
+    const state = step.state || 'visible'
+    if (state === 'attached') return nodes.length > 0
+    if (state === 'detached') return nodes.length === 0
+    if (state === 'hidden') return !candidates.length
+    return !!candidates.length
   }
-  return best
+  if (!selector && !role && text) {
+    const rank = el => [
+      click && !(el.matches(interactive) || el.closest(interactive) || getComputedStyle(el).cursor === 'pointer'),
+      click && !el.closest(modal), norm(el.innerText) !== norm(text),
+      el.getBoundingClientRect().width * el.getBoundingClientRect().height
+    ]
+    const keys = new Map(candidates.map(el => [el, rank(el)]))
+    candidates.sort((a,b) => {
+      const x = keys.get(a), y = keys.get(b)
+      return x[0]-y[0] || x[1]-y[1] || x[2]-y[2] || x[3]-y[3]
+    })
+  }
+  if (action === 'text') {
+    const cap = Math.max(100, Math.min(8000, Math.trunc(step.maxChars ?? 1500)))
+    const read = el => {
+      if (el.type === 'password') return ''
+      return String(el.matches('input,select,textarea') ? el.value : el.innerText || '').slice(0, cap)
+    }
+    if (step.all) {
+      const texts = candidates.slice(0, 100).map(el => read(el).trim())
+      return { texts, count: texts.length }
+    }
+    return candidates.length ? { text: read(candidates[0]) } : null
+  }
+  let el = candidates[0]
+  if (!el) return null
+  if (click) {
+    const ancestor = el.closest('button, a, [role="button"]')
+    if (ancestor && visible(ancestor)) el = ancestor
+    el.scrollIntoView({ block: 'center', inline: 'center' })
+  }
+  const r = el.getBoundingClientRect()
+  const x = r.left + r.width / 2, y = r.top + r.height / 2
+  if (action === 'box') return { box: { x: r.left, y: r.top, width: r.width, height: r.height } }
+  if (['click','fill','select'].includes(action) && !step.force &&
+      (el.disabled || el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true')) throw Error('Element is disabled')
+  if (action === 'click' && !step.force) {
+    const hit = document.elementFromPoint(x, y)
+    if (!hit || (hit !== el && !el.contains(hit))) throw Error('Element is obscured or outside viewport')
+  }
+  if (action === 'press') {
+    el.focus()
+    return {}
+  }
+  if (action === 'fill') {
+    if (el.readOnly) throw Error('Input is read-only')
+    const value = String(step.value ?? '')
+    el.focus()
+    if (el.matches('input,textarea')) {
+      if (el.type === 'file') throw Error('Use upload for file inputs')
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value)
+    } else if (el.isContentEditable) el.textContent = value
+    else throw Error('Target is not editable')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+  if (action === 'select') {
+    if (el.tagName !== 'SELECT') throw Error('Select element required')
+    const options = Array.from(el.options)
+    const opt = step.label !== undefined ? options.find(o => o.label === String(step.label))
+      : Number.isInteger(step.index) ? options[step.index]
+      : options.find(o => o.value === String(step.value)) || options.find(o => o.label === String(step.value))
+    if (!opt || opt.disabled) throw Error('Option not found or disabled')
+    el.selectedIndex = opt.index
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+    return { selected: [opt.value] }
+  }
+  return { x, y, matched: '<' + el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + Array.from(el.classList).slice(0, 2).map(c => '.' + c).join('') + '>' }
 }
+
+async function runLocator(tabId, step) {
+  const isWait = step.action === 'wait'
+  if (!step.selector && !step.role && !step.text) throw Error(step.action + ' requires a locator')
+  const timeout = Math.min(30000, Math.max(300, step.timeoutMs ?? (isWait ? 4500 : 1000)))
+  const end = Date.now() + timeout
+  const expr = '(' + locateInPage.toString() + ')(' + JSON.stringify(step) + ')'
+  do {
+    const result = await evalInTab(tabId, expr)
+    if (result) return result
+    if (Date.now() >= end) break
+    await sleep(Math.min(80, end - Date.now()))
+  } while (true)
+  throw Error('Timeout ' + timeout + 'ms: element not found or not ' + (step.state || 'visible') + ' for ' + step.action)
+}
+
 
 async function mousePoint(tabId, step, x, y, origin) {
   if (step.selector || step.role || step.text) {
-    const point = await evalInTab(tabId, '(' + mousePointInPage.toString() + ')(' + JSON.stringify(step) + ')')
-    if (!point) throw new Error('Visible element not found for ' + step.action)
-    return point
+    const { x, y } = await runLocator(tabId, step)
+    return { x, y }
   }
   if (origin && x === undefined && y === undefined && (step.dx !== undefined || step.dy !== undefined)) {
     x = origin.x + (step.dx ?? 0)
@@ -1067,12 +1187,16 @@ async function execRpcCommand(tabId, method, params = {}) {
   try {
     if (method === 'screenshot') {
       await cdpSend(tabId, 'Page.enable', {}).catch(() => {})
+      const measure = () => evalInTab(tabId, '({width:innerWidth,height:innerHeight,scrollX,scrollY,dpr:devicePixelRatio})')
+      const before = await measure()
       const cap = await cdpSend(tabId, 'Page.captureScreenshot', {
         format: 'png',
         captureBeyondViewport: !!params.fullPage
       })
       const tab = await chrome.tabs.get(tabId).catch(() => null)
-      return { dataBase64: cap.data, url: (tab && tab.url) || '' }
+      if (!params.fullPage && JSON.stringify(before) !== JSON.stringify(await measure()))
+        throw new Error('Viewport changed during capture. Retry the screenshot.')
+      return { dataBase64: cap.data, url: (tab && tab.url) || '', viewport: { width: before.width, height: before.height } }
     }
 
     if (method === 'input') {
@@ -1199,6 +1323,10 @@ async function execRpcCommand(tabId, method, params = {}) {
       if (d.acting) throw new Error('Another browser_act is running on this tab')
       d.acting = true
       mouse = d.mouse ??= { x: 0, y: 0, button: null, keepPressed: false }
+      if (d.owner !== params.owner) d.dialogs = []
+      d.owner = params.owner
+      d.dialogError = null
+      await cdpSend(tabId, 'Page.enable')
       const steps = Array.isArray(params.steps) ? params.steps : []
       const results = []
       let autoReleasedMouse
@@ -1211,24 +1339,13 @@ async function execRpcCommand(tabId, method, params = {}) {
             const start = Date.now()
             const result = await mouseAction(tabId, d, mouse, { ...step, action })
             results.push({ index: i, action, ok: true, ...result, ms: Date.now() - start })
+          } else if (action === 'dialog') {
+            const queued = (d.dialogs ??= []).push({ accept: step.accept, promptText: step.promptText })
+            results.push({ index: i, action, ok: true, queued })
           } else if (action === 'wait') {
-            if (step.ms) {
-              await sleep(Math.min(30000, Math.max(0, Number(step.ms))))
-              results.push({ index: i, action, ok: true })
-            } else if (step.selector) {
-              const deadline = Date.now() + (Number(step.timeoutMs) || 4500)
-              let found = false
-              while (Date.now() < deadline) {
-                found = await evalInTab(tabId, `!!document.querySelector(${JSON.stringify(step.selector)})`)
-                if (found) break
-                await sleep(120)
-              }
-              if (!found) throw new Error(`Timeout waiting for selector: ${step.selector}`)
-              results.push({ index: i, action, ok: true })
-            } else {
-              await sleep(200)
-              results.push({ index: i, action, ok: true })
-            }
+            if (step.selector || step.role || step.text) await runLocator(tabId, step)
+            else await sleep(Math.min(10000, Math.max(10, step.ms ?? 300)))
+            results.push({ index: i, action, ok: true })
           } else if (action === 'upload' || action === 'set_files') {
             const files = Array.isArray(step.files) ? step.files : (step.file ? [step.file] : [])
             const sel = String(step.selector || 'input[type="file"]')
@@ -1249,9 +1366,7 @@ async function execRpcCommand(tabId, method, params = {}) {
             results.push({ index: i, action: 'press', ok: true, key: String(step.originalKey || 'Control+v'), pastedLength: text.length, via: 'clipboard-insertText' })
           } else if (action === 'press') {
             const rawKey = String(step.key || 'Enter').trim()
-            if (step.selector) {
-              await evalInTab(tabId, `(() => { const el = document.querySelector(${JSON.stringify(String(step.selector))}); if (!el) throw new Error('Selector not found'); el.focus(); })()`)
-            }
+            if (step.selector || step.role || step.text) await runLocator(tabId, step)
             const parts = rawKey.split('+').map((s) => s.trim()).filter(Boolean)
             let modifiers = 0
             const nonMods = []
@@ -1300,117 +1415,15 @@ async function execRpcCommand(tabId, method, params = {}) {
             results.push({ index: i, action, ok: true, key: rawKey, modifiers, ...(commands.length ? { commands } : {}) })
           } else if (action === 'scroll') {
             results.push({ index: i, action, ok: true, ...await scrollExternal(tabId, step) })
-          } else if (action === 'text') {
-            const sel = JSON.stringify(String(step.selector || 'body'))
-            const maxChars = Math.min(8000, Math.max(50, Number(step.maxChars) || 1500))
-            if (step.all) {
-              const texts = await evalInTab(tabId, `Array.from(document.querySelectorAll(${sel})).map((e) => (e.innerText || e.textContent || '').trim().slice(0, ${maxChars}))`)
-              results.push({ index: i, action, ok: true, texts })
-            } else {
-              const text = await evalInTab(tabId, `(() => { const el = document.querySelector(${sel}); if (!el) throw new Error('Selector not found'); return (el.innerText || el.textContent || '').trim().slice(0, ${maxChars}); })()`)
-              results.push({ index: i, action, ok: true, text })
-            }
-          } else if (action === 'box') {
-            const sel = JSON.stringify(String(step.selector || ''))
-            const box = await evalInTab(tabId, `(() => { const el = document.querySelector(${sel}); if (!el) throw new Error('Selector not found'); const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }; })()`)
-            results.push({ index: i, action, ok: true, box })
+          } else if (['text','box','fill','select'].includes(action)) {
+            const result = await runLocator(tabId, step)
+            if (action === 'fill') emitAiCursor(tabId, { x: result.x, y: result.y, action, label: 'browser_act · 输入' })
+            results.push({ index: i, action, ok: true, ...result })
           } else if (action === 'click' || action === 'hover') {
             if (action === 'click' && mouse.button) throw new Error('Mouse button already held: ' + mouse.button)
-            let cx = Number(step.x)
-            let cy = Number(step.y)
-            let matchedDesc = null
-            const usedLocator = !Number.isFinite(cx) || !Number.isFinite(cy)
-            if (usedLocator) {
-              const box = await evalInTab(tabId, `(() => {
-                const sel = ${JSON.stringify(step.selector ? String(step.selector) : '')};
-                const targetRaw = ${JSON.stringify(step.text ? String(step.text) : '')};
-                const exact = ${step.exact ? 'true' : 'false'};
-                const force = ${step.force ? 'true' : 'false'};
-                const isClick = ${action === 'click' ? 'true' : 'false'};
-                const normText = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
-                const target = normText(targetRaw);
-                const INTERACTIVE_SEL = 'button,a,[role="button"],[role="tab"],[role="menuitem"],input[type="button"],input[type="submit"]';
-                const MODAL_SEL = 'dialog[open],[role="dialog"],[aria-modal="true"],.el-dialog,.el-message-box,.ant-modal,.modal,.dialog';
-                const describe = (n) => {
-                  if (!n || n.nodeType !== 1) return String(n);
-                  let s = n.tagName.toLowerCase();
-                  if (n.id) s += '#' + n.id;
-                  if (n.classList && n.classList.length) s += '.' + Array.from(n.classList).slice(0, 2).join('.');
-                  return '<' + s + '>';
-                };
-                const isVis = (n) => {
-                  if (!n || n.nodeType !== 1) return false;
-                  const st = getComputedStyle(n);
-                  if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
-                  const r = n.getBoundingClientRect();
-                  return r.width > 0 && r.height > 0;
-                };
-                const getText = (n) => {
-                  const isPwd = n.tagName === 'INPUT' && String(n.type || '').toLowerCase() === 'password';
-                  const v = isPwd ? '' : n.value;
-                  return normText(n.innerText || n.textContent || v || n.getAttribute('aria-label') || '');
-                };
-                const isInteractive = (n) => {
-                  if (!n || n.nodeType !== 1) return false;
-                  if (n.matches(INTERACTIVE_SEL) || n.closest(INTERACTIVE_SEL)) return true;
-                  try { return getComputedStyle(n).cursor === 'pointer'; } catch { return false; }
-                };
-                const inModal = (n) => !!(n && n.closest && n.closest(MODAL_SEL));
-                const rawList = sel
-                  ? Array.from(document.querySelectorAll(sel))
-                  : Array.from(document.querySelectorAll('a,button,[role="button"],[role="tab"],[role="menuitem"],li,span,div,label,input,textarea'));
-                let cands = rawList.filter(isVis);
-                if (target) {
-                  cands = cands.filter((n) => {
-                    const t = getText(n);
-                    return exact ? t === target : t.includes(target);
-                  });
-                  cands.sort((a, b) => {
-                    if (!sel) {
-                      const ia = isInteractive(a) ? 0 : 1;
-                      const ib = isInteractive(b) ? 0 : 1;
-                      if (ia !== ib) return ia - ib;
-                      const ma = inModal(a) ? 0 : 1;
-                      const mb = inModal(b) ? 0 : 1;
-                      if (ma !== mb) return ma - mb;
-                    }
-                    const ea = getText(a) === target ? 0 : 1;
-                    const eb = getText(b) === target ? 0 : 1;
-                    if (ea !== eb) return ea - eb;
-                    const ra = a.getBoundingClientRect();
-                    const rb = b.getBoundingClientRect();
-                    return (ra.width * ra.height) - (rb.width * rb.height);
-                  });
-                }
-                let el = cands[0] || null;
-                if (!el) throw new Error('Element not found or not visible');
-                const clickableAncestor = el.closest('button, a, [role="button"]');
-                if (clickableAncestor && isVis(clickableAncestor)) {
-                  el = clickableAncestor;
-                }
-                if (isClick && !force && (el.disabled || el.getAttribute('aria-disabled') === 'true')) {
-                  throw new Error('Element is disabled: ' + describe(el));
-                }
-                el.scrollIntoView({ block: 'center', inline: 'center' });
-                const r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0) throw new Error('Element has zero bounding box');
-                const x = r.left + r.width / 2;
-                const y = r.top + r.height / 2;
-                if (isClick && !force) {
-                  const hit = document.elementFromPoint(x, y);
-                  if (!hit) {
-                    throw new Error('Element is outside viewport or not hittable at (' + Math.round(x) + ', ' + Math.round(y) + ')');
-                  }
-                  if (hit !== el && !el.contains(hit)) {
-                    throw new Error('Element is obscured: ' + describe(hit) + ' intercepts pointer events at (' + Math.round(x) + ', ' + Math.round(y) + ')');
-                  }
-                }
-                return { x, y, matched: describe(el) };
-              })()`)
-              cx = box.x
-              cy = box.y
-              matchedDesc = box.matched || null
-            }
+            const usedLocator = !!(step.selector || step.role || step.text)
+            const { x: cx, y: cy, matched: matchedDesc } = usedLocator ? await runLocator(tabId, step) : step
+            if (!Number.isFinite(cx) || !Number.isFinite(cy)) throw Error(action + ' requires a locator or finite coordinates')
             const actLabelWord = action === 'click' ? '点击' : '悬停'
             const actHint = String(step.text || step.selector || matchedDesc || '').trim().slice(0, 18)
             const cursorLabel = actHint ? `browser_act · ${actLabelWord} ${actHint}` : `browser_act · ${actLabelWord}`
@@ -1424,58 +1437,12 @@ async function execRpcCommand(tabId, method, params = {}) {
               await releaseMouse(tabId, mouse)
             }
             results.push({ index: i, action, ok: true, x: Math.round(cx), y: Math.round(cy), hitTest: usedLocator ? 'ok' : 'coords', ...(matchedDesc ? { matched: matchedDesc } : {}) })
-          } else if (action === 'fill') {
-            const sel = JSON.stringify(String(step.selector || ''))
-            const val = JSON.stringify(String(step.value ?? ''))
-            const pos = await evalInTab(tabId, `(() => {
-              const el = document.querySelector(${sel});
-              if (!el) throw new Error('Input element not found');
-              const r = el.getBoundingClientRect();
-              return r.width > 0 && r.height > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
-            })()`)
-            if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-              const fillHint = String(step.selector || '').trim().slice(0, 18)
-              emitAiCursor(tabId, { x: pos.x, y: pos.y, action: 'fill', label: fillHint ? `browser_act · 输入 ${fillHint}` : 'browser_act · 输入', ripple: false })
-            }
-            await evalInTab(tabId, `(() => {
-              const el = document.querySelector(${sel});
-              if (!el) throw new Error('Input element not found');
-              el.focus();
-              if ('value' in el) {
-                const proto = Object.getPrototypeOf(el);
-                const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                if (desc && desc.set) desc.set.call(el, ${val});
-                else el.value = ${val};
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-              } else if (el.isContentEditable) {
-                el.textContent = ${val};
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-              }
-            })()`)
-            results.push({ index: i, action, ok: true, ...(pos ? { x: pos.x, y: pos.y } : {}) })
-          } else if (action === 'select') {
-            const sel = JSON.stringify(String(step.selector || ''))
-            const val = JSON.stringify(step.value !== undefined ? String(step.value) : null)
-            const lbl = JSON.stringify(step.label !== undefined ? String(step.label) : null)
-            const idx = Number.isInteger(step.index) ? step.index : -1
-            await evalInTab(tabId, `(() => {
-              const el = document.querySelector(${sel});
-              if (!el || el.tagName !== 'SELECT') throw new Error('Select element not found');
-              let opt = null;
-              if (${val} !== null) opt = Array.from(el.options).find((o) => o.value === ${val});
-              else if (${lbl} !== null) opt = Array.from(el.options).find((o) => o.text.trim() === ${lbl});
-              else if (${idx} >= 0) opt = el.options[${idx}] || null;
-              if (!opt) throw new Error('Option not found');
-              el.value = opt.value;
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-            })()`)
-            results.push({ index: i, action, ok: true })
           } else {
             throw new Error(`Unsupported external action: ${action}`)
           }
+          if (d.dialogError) throw d.dialogError
         } catch (err) {
+          d.dialogs = []
           const errMsg = String(err && err.message || err)
           if (step.stopOnError === false) {
             if (mouse.button && d.mouse === mouse) autoReleasedMouse = await releaseMouse(tabId, mouse)
@@ -1830,6 +1797,7 @@ async function execRpcCommand(tabId, method, params = {}) {
 
     throw new Error(`Unknown RPC method: ${method}`)
   } catch (err) {
+    if (mouse) d.dialogs = []
     if (mouse && mouse === d.mouse && mouse.button) {
       await releaseMouse(tabId, mouse).catch(() => { d.mouse = null })
     }
@@ -1953,6 +1921,8 @@ async function connectToDsh() {
           })
         } else {
           watchedTabs.delete(tabId)
+          const d = debuggerState.get(tabId)
+          if (d) d.dialogs = []
           if (debuggerState.get(tabId)?.mouse?.button) await interruptMouse(tabId)
         }
         await reconcileTabWatch(tabId, { forceFrame: isActive })

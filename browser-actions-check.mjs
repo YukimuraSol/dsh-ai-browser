@@ -132,6 +132,58 @@ try {
   assert.equal(recovered.autoReleasedMouse,'left')
   assert.deepEqual(recovered.results.map(x=>x.ok),[true,false,true,true])
   assert.equal(events.at(-4).buttons,0)
+  await page.setContent(`<label>User<input id="user"></label><input type="password" value="MASK">
+    <select aria-label="Mode"><option value="old">A</option><option value="new">Blue</option></select>
+    <span hidden id="hidden">Later</span><button aria-labelledby="desc" onclick="out.textContent='hit'">Run</button>
+    <span id="desc">Start</span><output id="out">idle</output>
+    <script>window.right=0;document.oncontextmenu=e=>{e.preventDefault();window.right++}</script>`)
+  for (const source of ['builtin','external']) {
+    ts.source = source
+    const user = {role:'textbox',name:'User'}
+    const button = {role:'button',name:'Start'}
+    const select = {role:'combobox',name:'Mode'}
+    await page.evaluate(() => { window.right=0;out.textContent='idle';document.querySelector('select').selectedIndex=0 })
+    const res = await act(
+      {action:'fill',...user,value:'ok29'}, {action:'text',...user},
+      {action:'text',selector:'input',all:true},{action:'select',...select,value:'Blue'},
+      {action:'text',...select}, {action:'box',...button}, {action:'hover',...button},
+      {action:'click',...button,button:'right'}, {action:'click',x:25,y:95,button:'right'},
+      {action:'text',selector:'#out'}, {action:'click',...button}, {action:'text',selector:'#out'})
+    const a = res.results
+    assert.equal(a[1].text,'ok29')
+    assert.deepEqual(a[2].texts,['ok29',''])
+    assert.deepEqual(a[3].selected,['new'])
+    assert.equal(a[4].text,'new')
+    assert.ok(a[5].box.width>0)
+    assert.equal(await page.evaluate(()=>window.right),2)
+    assert.deepEqual([a[9].text,a[11].text],['idle','hit'])
+    const wait={action:'wait',selector:'#hidden',timeoutMs:300}
+    await act({...wait,state:'attached'},{...wait,state:'hidden'},{...wait,state:'detached',selector:'#gone'},
+      {action:'wait',text:'Start',exact:true},{action:'wait',...button})
+    await assert.rejects(act(wait),/Timeout|timeout/)
+    await assert.rejects(act({...wait,state:'bogus'}),/Invalid wait state/)
+    await assert.rejects(act({action:'click',button:'bad',x:1,y:2}),/Invalid mouse button/)
+    await page.evaluate(()=>setTimeout(()=>document.querySelector('#hidden').hidden=false,100))
+    await act({...wait,state:'visible',timeoutMs:1500})
+    await page.evaluate(()=>{document.querySelector('#hidden').hidden=true})
+  }
+  ts.source = 'external'
+  const handle = new Function('cdpSend', rpcSource + '\nreturn handlePageDialog')((_, method, args) => cdp.send(method,args))
+  // Keep Playwright from dismissing the dialog before the relay receives the CDP event.
+  page.on('dialog', () => {})
+  const handled = []
+  cdp.on('Page.javascriptDialogOpening', event => handled.push(handle('test',debuggers.get('test'),event)))
+  await page.setContent(`<button onclick="document.title=prompt('value')">Ask</button>
+    <button onclick="document.title=String(confirm('ok'))">Confirm</button>`)
+  await act({action:'dialog',promptText:'answered'})
+  await act({action:'click',text:'Ask'})
+  assert.equal(await page.title(),'answered')
+  await act({action:'dialog',accept:false},{action:'click',text:'Confirm'})
+  assert.equal(await page.title(),'false')
+  await Promise.all(handled)
+  assert.equal(handled.length,2)
+  console.log('PASS locator, wait states, form readback, right click and native dialogs')
+
   console.log('PASS scroll, boundary, timeout recovery, external and built-in insertion, external CDP drag, mouse masks and cleanup')
 } finally {
   await browser.close()

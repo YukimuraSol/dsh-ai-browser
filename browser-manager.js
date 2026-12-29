@@ -1,3 +1,5 @@
+import { ShotCache, checkPreview, markScreenshot, pngSize } from './screenshot-preview.js'
+import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -137,6 +139,7 @@ export class BrowserManager {
 
     /** @type {Map<string, any>} */
     this.sessions = new Map()
+    this.shots = new ShotCache()
     /** @type {Set<{ send: (obj: any) => void }>} */
     this.controlClients = new Set()
     /** @type {Map<string, any>} */
@@ -2329,7 +2332,8 @@ export class BrowserManager {
       }
       if (opts.includeScreenshot) {
         const shot = await this._capturePng(sessionId, false)
-        result.screenshotPath = shot.path
+        result.screenshotPath = this._writeShot(shot.png)
+        Object.assign(result.viewport, shot.viewport)
       }
       return result
     })
@@ -2346,7 +2350,7 @@ export class BrowserManager {
       loc = page.locator(step.selector)
       if (textPattern) loc = loc.filter({ hasText: textPattern })
     } else if (step.role) {
-      loc = page.getByRole(step.role, step.name ? { name: step.name } : undefined)
+      loc = page.getByRole(step.role, step.name ? { name: step.name, exact: !!step.exact } : undefined)
       if (textPattern) loc = loc.filter({ hasText: textPattern })
     } else if (step.text) {
       loc = page.getByText(step.text, { exact: !!step.exact })
@@ -2384,6 +2388,12 @@ export class BrowserManager {
       return { ok: false, message: NO_AI_CONTROL_MESSAGE }
     }
     steps = steps.map(step => {
+      if (step?.action === 'wait' && step.state !== undefined && !['visible','hidden','attached','detached'].includes(step.state)) {
+        throw Error('Invalid wait state')
+      }
+      if (step?.action === 'click' && step.button !== undefined && !['left','right','middle'].includes(step.button)) {
+        throw Error('Invalid mouse button')
+      }
       if (!['paste', 'typeText', 'insertText'].includes(step?.action)) return step
       const text = step.text ?? step.value
       if (typeof text !== 'string') throw new Error('insertText requires explicit text or value; use press Control+v for clipboard paste')
@@ -2413,7 +2423,7 @@ export class BrowserManager {
           if (action === 'click') {
             if (typeof step.x === 'number' && typeof step.y === 'number' && !step.selector && !step.text && !step.role) {
               await this.emitCursor(sessionId, step.x, step.y, 'browser_act · 点击坐标', true, glideMs, 'pointer')
-              await page.mouse.click(step.x, step.y)
+              await page.mouse.click(step.x, step.y, { button: step.button ?? 'left' })
             } else {
               const loc = this._resolveLocator(page, step)
               const b = await loc.boundingBox({ timeout })
@@ -2422,7 +2432,7 @@ export class BrowserManager {
                 throw new Error(`Element is disabled for click: ${targetDesc || '(unknown)'}`)
               }
               await this.emitCursor(sessionId, b.x + b.width / 2, b.y + b.height / 2, targetDesc ? `browser_act · 点击 ${targetDesc}` : 'browser_act · 点击元素', true, glideMs, 'pointer')
-              await loc.click({ timeout })
+              await loc.click({ timeout, button: step.button ?? 'left' })
             }
             results.push({ index: i, action, ok: true, ms: Date.now() - t0 })
           } else if (action === 'fill') {
@@ -2742,32 +2752,63 @@ export class BrowserManager {
     })
   }
 
-  async _capturePng(sessionId, fullPage, customPath) {
-    const page = await this.ensureStarted(sessionId)
+  _writeShot(png, customPath) {
     mkdirSync(this.shotsDir, { recursive: true })
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    const outPath = customPath ? resolve(customPath) : join(this.shotsDir, `shot-${stamp}.png`)
-    await page.screenshot({ path: outPath, fullPage: !!fullPage })
-    return { path: outPath, url: page.url(), viewport: { ...this.viewport } }
+    const path = customPath ? resolve(customPath) : join(this.shotsDir, `shot-${randomUUID()}.png`)
+    writeFileSync(path, png)
+    return path
+  }
+
+  async _capturePng(sessionId, fullPage) {
+    const page = await this.ensureStarted(sessionId)
+    const measure = () => page.evaluate(() => ({
+      width: innerWidth, height: innerHeight, scrollX, scrollY, dpr: devicePixelRatio
+    }))
+    const before = await measure()
+    const png = await page.screenshot({ type: 'png', fullPage: !!fullPage })
+    if (!fullPage && JSON.stringify(before) !== JSON.stringify(await measure()))
+      throw Error('Viewport changed during capture. Retry the screenshot.')
+    return { png, url: page.url(), viewport: { width: before.width, height: before.height } }
   }
 
   async screenshot(sessionId, opts = {}) {
-    const s0 = this._getSession(sessionId)
-    const ctrlTs = this._getAiControlledTabState(s0)
-    if (!ctrlTs) {
-      return { ok: false, message: NO_AI_CONTROL_MESSAGE }
+    checkPreview(opts)
+    const s = this._getSession(sessionId)
+    const tab = this._getAiControlledTabState(s)
+    if (!tab) return { ok: false, message: NO_AI_CONTROL_MESSAGE }
+    const external = tab.source === 'external'
+    const frame = opts.shotId
+      ? this.shots.get(s, tab, opts.shotId)
+      : await this._withAiLock(sessionId, 'screenshot', async () => {
+          if (external) return this._externalScreenshot(s, tab, opts)
+          await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_screenshot · 截图', false, false, 'pointer')
+          return this._capturePng(sessionId, !!opts.fullPage)
+        })
+    if (!frame.png) return frame
+    if (tab !== this._getAiControlledTabState(s)) throw Error('Tab changed during capture. Retry the screenshot.')
+    const { png, viewport, url } = frame
+    const result = { source: tab.source, pageId: tab.pageId, url, viewport, imageSize: pngSize(png) }
+    if (opts.fullPage) return { ...result, path: this._writeShot(png, opts.path) }
+    if (!viewport?.width || !viewport?.height) {
+      if (opts.grid || opts.points?.length) throw Error('Reload the extension to measure the CSS viewport.')
+      return { ...result, path: this._writeShot(png, opts.path), warning: 'No CSS viewport. Reload the extension before using coordinates.' }
     }
-    if (ctrlTs.source === 'external') {
-      return this._withAiLock(sessionId, 'screenshot', (s) => this._externalScreenshot(s, ctrlTs, opts))
+    const marked = opts.grid || opts.points?.length ? markScreenshot(png, viewport, opts) : null
+    result.path = this._writeShot(marked?.png || png, opts.path)
+    result.shotId = opts.shotId || this.shots.put(s, tab, png, viewport, url)
+    if (!result.shotId) result.warning = 'Image too large for shotId reuse.'
+    if (opts.shotId) result.cached = true
+    if (marked) {
+      result.points = marked.points
+      result.cssBounds = marked.bounds
+      if (opts.grid ?? (opts.zoom > 1)) result.gridStep = marked.major
     }
-    return this._withAiLock(sessionId, 'screenshot', async (s) => {
-      await this.emitCursor(sessionId, s.aiCursor.x || this.viewport.width * 0.5, s.aiCursor.y || 90, 'browser_screenshot · 截图', false, false, 'pointer')
-      return this._capturePng(sessionId, !!opts.fullPage, opts.path)
-    })
+    return result
   }
 
   async closeSession(sessionId = '__default__') {
     const s = this._getSession(sessionId)
+    this.shots.prune(s)
     await this._releaseMouseIfHeld(s)
     this.hideCursor(sessionId)
     const all = [...s.tabStates]
@@ -3364,7 +3405,7 @@ export class BrowserManager {
       pageId: ts.pageId,
       ...data,
       items,
-      viewport: { ...(ts.extViewport || { width: 1280, height: 800 }), mode: 'external' }
+      viewport: { ...(data?.viewport || vp), mode: 'external' }
     }
     delete out.elements
     if (opts.includeScreenshot && data && data.screenshotBase64) {
@@ -3475,7 +3516,7 @@ export class BrowserManager {
     let batchStepOffset = 0
     const flushBatch = async () => {
       if (pendingBatch.length === 0) return
-      const r = await this.relayHub.rpc(ts.pageId, 'act', { steps: pendingBatch }, 60000)
+      const r = await this.relayHub.rpc(ts.pageId, 'act', { steps: pendingBatch, owner: s.id }, 60000)
       lastRes = r
       if (r && Array.isArray(r.results)) {
         for (let k = 0; k < r.results.length; k++) {
@@ -3506,10 +3547,9 @@ export class BrowserManager {
       if (step && step.action === 'press' && this._isPasteComboKey(step.key)) {
         const clipText = await this._readOsClipboardText()
         if (clipText !== null) {
-          if (step.selector) {
+          if (step.selector || step.role || step.text) {
             pendingBatch.push({
-              action: 'fill',
-              selector: step.selector,
+              ...step, action: 'fill',
               value: clipText
             })
             continue
@@ -3566,17 +3606,8 @@ export class BrowserManager {
     if (!res || !res.dataBase64) {
       throw new Error('External browser screenshot returned empty data')
     }
-    mkdirSync(this.shotsDir, { recursive: true })
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    const outPath = opts.path ? resolve(opts.path) : join(this.shotsDir, `shot-ext-${stamp}.png`)
-    writeFileSync(outPath, Buffer.from(res.dataBase64, 'base64'))
-    return {
-      source: 'external',
-      pageId: ts.pageId,
-      path: outPath,
-      url: res.url || ts.savedUrl || '',
-      viewport: { ...(ts.extViewport || { width: 1280, height: 800 }) }
-    }
+    if (res.viewport?.width > 0 && res.viewport?.height > 0) ts.extViewport = { ...res.viewport }
+    return { png: Buffer.from(res.dataBase64, 'base64'), url: res.url || ts.savedUrl || '', viewport: res.viewport }
   }
 
   _isPasteComboKey(rawKey) {
