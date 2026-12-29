@@ -13,12 +13,27 @@ try {
   const src = readFileSync(new URL('./extension-relay/background.js', import.meta.url), 'utf8')
   const rpcSource = src.slice(src.indexOf('async function evalInTab('), src.indexOf('function clearReconnect('))
   let hangWheel = false
+  let failMove = false
+  const events = [], cursors = [], debuggers = new Map(), waits = []
   // Exercise the real extension dispatch and Chrome protocol on a private test page.
   const rpc = new Function('cdpSend','ensureAttached','sendWs','instanceId','chrome','sleep',
     rpcSource + '\nreturn execRpcCommand')(
-    (_, method, args) => hangWheel && method === 'Input.dispatchMouseEvent' ? new Promise(() => {}) : cdp.send(method, args),
-    async () => ({ busyCount: 0, screencastActive: true }), () => {}, 'test',
-    { tabs: { get: async () => ({}) } }, ms => new Promise(r => setTimeout(r, ms)))
+    (_, method, args) => {
+      if (method === 'Input.dispatchMouseEvent') {
+        events.push(args)
+        if (hangWheel && args.type === 'mouseWheel') return new Promise(() => {})
+        if (failMove && args.type === 'mouseMoved' && args.buttons) throw new Error('injected CDP failure')
+      }
+      return cdp.send(method, args)
+    },
+    async id => {
+      if (!debuggers.has(id)) debuggers.set(id, { busyCount: 0, screencastActive: true })
+      return debuggers.get(id)
+    }, e => cursors.push(e), 'test',
+    { tabs: { get: async () => ({}) } }, ms => {
+      waits.push(ms)
+      return new Promise(r => setTimeout(r, ms))
+    })
   const ts = { source: 'external', pageId: 'test' }
   Object.assign(mgr, {
     _getSession: () => ({}), _getAiControlledTabState: () => ts,
@@ -51,7 +66,73 @@ try {
     await assert.rejects(act({ action: 'paste', selector: 'canvas', text: 'wrong' }), /focus/)
     assert.equal(await page.locator('#edit').inputValue(), 'A乙C')
   }
-  console.log('PASS scroll, boundary, timeout recovery, external and built-in insertion')
+  ts.source = 'external'
+  await page.setContent(`<style>body{margin:0}#src,#dst{width:40px;height:40px;position:absolute;top:40px}
+    #src{left:20px}#dst{left:220px}input{width:250px;margin:0}</style>
+    <input type="range" value="50"><div id="src">start</div><div id="dst">end</div><script>
+    window.log = []
+    for (const t of ['pointerdown','mousedown','pointermove','mousemove','pointerup','mouseup'])
+      document.addEventListener(t,e=>log.push([e.type,e.clientX,e.clientY,e.buttons]))
+    document.oncontextmenu = e => e.preventDefault()
+    </script>`)
+  events.length = 0
+  waits.length = 0
+  debuggers.get('test').attachedAt = Date.now()
+  const drag = { action: 'drag', selector: '#src', toSelector: '#dst', steps: 4 }
+  const result = (await act(drag)).results[0]
+  assert.equal(waits.length, 1)
+  assert.ok(waits[0] > 0 && waits[0] <= 500)
+  assert.deepEqual(result.from, { x: 40, y: 60 })
+  assert.deepEqual(result.to, { x: 240, y: 60 })
+  assert.deepEqual(events.map(e => [e.type, e.x, e.buttons]), [
+    ['mouseMoved',40,0], ['mousePressed',40,1], ['mouseMoved',90,1], ['mouseMoved',140,1],
+    ['mouseMoved',190,1], ['mouseMoved',240,1], ['mouseReleased',240,0]
+  ])
+  const trace = await page.evaluate(() => log)
+  assert.deepEqual(trace.slice(-2), [['pointerup',240,60,0],['mouseup',240,60,0]])
+  for (const type of ['pointermove','mousemove']) {
+    assert.deepEqual(trace.filter(e => e[0] === type && e[3] === 1).map(e => e[1]), [90,140,190,240])
+  }
+  assert.equal(cursors.at(-1).x, 240)
+  await act({ action: 'drag', role: 'slider', dx: 70 })
+  assert.equal(waits.length, 1, 'subsequent drags on the same attachment need no extra delay')
+  assert.ok(Number(await page.locator('input').inputValue()) > 70)
+  const down = { action: 'mousedown', x: 40, y: 60, keepPressed: true }
+  for (const [button, mask] of [['left',1], ['right',2], ['middle',4]]) {
+    events.length = 0
+    assert.equal((await act({ ...down, button })).autoReleasedMouse, undefined)
+    await act({ action: 'mousemove', dx: 20, steps: 2 }, { action: 'mousemove', toX: 90, toY: 90, steps: 3 })
+    await act({ action: 'mouseup', selector: '#dst' })
+    assert.deepEqual(events.slice(1,-1).map(e => [e.x,e.y,e.buttons]), [
+      [40,60,mask],[50,60,mask],[60,60,mask],[70,70,mask],[80,80,mask],[90,90,mask],[240,60,mask]
+    ])
+    assert.equal(events.at(-1).button, button)
+    assert.equal(events.at(-1).buttons, 0)
+  }
+  assert.equal((await act({ ...down, keepPressed: false })).autoReleasedMouse, 'left')
+  await act({action:'drag', fromX:30, fromY:40, toX:80, toY:90, steps:1})
+  assert.equal(events.at(-2).x,80)
+  assert.equal(events.at(-3).x,55)
+  for (const bad of [{action:'drag',x:40,y:80}, {action:'drag',toSelector:'#dst'},
+    {action:'mousemove',x:NaN,y:10}, {action:'mousedown',button:'bad',x:10,y:10},
+    {action:'mousemove',selector:'#missing'}, {action:'mousemove',steps:'bad',dy:10}]) {
+    const before = events.length
+    await assert.rejects(act(bad), /finite|button|not found/)
+    assert.equal(events.length, before)
+  }
+  await act(down)
+  await assert.rejects(act({action:'mouseup',button:'middle'}), /already held/)
+  assert.equal(events.at(-1).type, 'mouseReleased')
+  failMove = true
+  await assert.rejects(act(drag), /injected CDP failure/)
+  assert.equal(events.at(-1).type, 'mouseReleased')
+  failMove = false
+  const recovered = await act(down, {action:'mousemove',selector:'#missing', stopOnError:false},
+    {action:'hover',selector:'#src'}, {action:'click',selector:'#dst'})
+  assert.equal(recovered.autoReleasedMouse,'left')
+  assert.deepEqual(recovered.results.map(x=>x.ok),[true,false,true,true])
+  assert.equal(events.at(-4).buttons,0)
+  console.log('PASS scroll, boundary, timeout recovery, external and built-in insertion, external CDP drag, mouse masks and cleanup')
 } finally {
   await browser.close()
 }

@@ -335,6 +335,7 @@ async function refreshTabsAndDiff({ fullSync = false } = {}) {
       continue
     }
     if (prev.visibility !== next.visibility) {
+      if (next.visibility !== 'VISIBLE') await interruptMouse(tabId)
       sendWs({
         type: 'tab_visibility',
         instanceId,
@@ -431,6 +432,7 @@ async function ensureAttached(tabId) {
     })
   })
   d.attached = true
+  d.attachedAt = Date.now()
   return d
 }
 
@@ -455,6 +457,7 @@ async function detachTabImmediately(tabId) {
   const d = debuggerState.get(tabId)
   if (!d) return
   clearDetachTimer(d)
+  await interruptMouse(tabId)
   if (d.screencastActive) {
     d.screencastActive = false
     await cdpSend(tabId, 'Page.stopScreencast', {}).catch(() => {})
@@ -689,6 +692,8 @@ chrome.debugger.onDetach.addListener((source) => {
   captureBindingHandlers.delete(tabId)
   const d = debuggerState.get(tabId)
   if (d) {
+    // The debugger is already gone. Invalidate any in-flight sequence.
+    d.mouse = null
     clearDetachTimer(d)
     d.attached = false
     d.screencastActive = false
@@ -728,6 +733,149 @@ function emitAiCursor(tabId, payload) {
     label: String(payload.label || ''),
     ripple: !!payload.ripple
   })
+}
+
+const MOUSE_MASK = { left: 1, right: 2, middle: 4 }
+// Quark's debugger banner animates on attach, producing native buttons=0
+// mousemoves at the desktop cursor. Let it settle before resolving the start.
+const MOUSE_ATTACH_SETTLE_MS = 500
+
+// Serialized into the page. Do not scroll between resolving drag endpoints.
+function mousePointInPage({ selector, text, exact, role, name }) {
+  const norm = s => String(s || '').trim().replace(/\s+/g, ' ')
+  const implicit = { button: 'button', 'a[href]': 'link', 'input[type=range]': 'slider',
+    'input[type=checkbox]': 'checkbox', 'input[type=radio]': 'radio',
+    'input:not([type]),input[type=text],textarea': 'textbox', select: 'combobox' }
+  let best, area = Infinity
+  for (const el of document.querySelectorAll(selector || '*')) {
+    if (!selector && role) {
+      const actual = el.getAttribute('role') || Object.entries(implicit).find(([sel]) => el.matches(sel))?.[1]
+      if (actual !== role) continue
+      const label = el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.innerText || el.value
+      if (name && !norm(label).toLowerCase().includes(norm(name).toLowerCase())) continue
+    }
+    if (text) {
+      const value = norm(el.textContent)
+      if (exact ? value !== norm(text) : !value.toLowerCase().includes(norm(text).toLowerCase())) continue
+    }
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height || getComputedStyle(el).visibility !== 'visible') continue
+    if (r.width * r.height <= area) {
+      best = { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      area = r.width * r.height
+    }
+    if (selector || role) break
+  }
+  return best
+}
+
+async function mousePoint(tabId, step, x, y, origin) {
+  if (step.selector || step.role || step.text) {
+    const point = await evalInTab(tabId, '(' + mousePointInPage.toString() + ')(' + JSON.stringify(step) + ')')
+    if (!point) throw new Error('Visible element not found for ' + step.action)
+    return point
+  }
+  if (origin && x === undefined && y === undefined && (step.dx !== undefined || step.dy !== undefined)) {
+    x = origin.x + (step.dx ?? 0)
+    y = origin.y + (step.dy ?? 0)
+  }
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(step.action + ' requires a locator or finite coordinates')
+  return { x, y }
+}
+
+function pointerSteps(step) {
+  const drag = step.action === 'drag'
+  if (step.steps === undefined) return drag ? 12 : 8
+  if (!Number.isFinite(step.steps)) throw new Error('steps must be a finite number')
+  return Math.max(drag ? 2 : 1, Math.min(drag ? 60 : 50, Math.round(step.steps)))
+}
+
+async function moveMouse(tabId, d, mouse, target, count = 1, action = 'mousemove') {
+  const { x, y } = mouse
+  for (let i = 1; i <= count; i++) {
+    if (d.mouse !== mouse) throw new Error('Mouse action interrupted')
+    const point = i === count ? target : {
+      x: x + (target.x - x) * i / count, y: y + (target.y - y) * i / count
+    }
+    await cdpSend(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseMoved', x: point.x, y: point.y, button: mouse.button || 'none', buttons: MOUSE_MASK[mouse.button] || 0
+    })
+    mouse.x = point.x
+    mouse.y = point.y
+    if (mouse.button && i < count && d.mouse === mouse) {
+      emitAiCursor(tabId, { ...point, action, label: 'browser_act · 拖动中' })
+    }
+  }
+  if (d.mouse !== mouse) throw new Error('Mouse action interrupted')
+}
+
+async function pressMouse(tabId, mouse, button, keepPressed) {
+  if (typeof button !== 'string' || !Object.hasOwn(MOUSE_MASK, button)) throw new Error('Invalid mouse button')
+  mouse.button = button
+  mouse.keepPressed = keepPressed
+  await cdpSend(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: mouse.x, y: mouse.y, button, buttons: MOUSE_MASK[button], clickCount: 1
+  })
+}
+
+async function releaseMouse(tabId, mouse, button = mouse.button) {
+  if (!button) return
+  await cdpSend(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: mouse.x, y: mouse.y, button, buttons: 0, clickCount: 1
+  })
+  mouse.button = null
+  mouse.keepPressed = false
+  return button
+}
+
+async function interruptMouse(tabId) {
+  const d = debuggerState.get(tabId)
+  if (!d?.mouse) return
+  const mouse = d.mouse
+  d.mouse = null
+  await releaseMouse(tabId, mouse).catch(() => {})
+}
+
+async function mouseAction(tabId, d, mouse, step) {
+  const { action, toSelector, toX, toY } = step
+  const button = step.button ?? mouse.button ?? 'left'
+  if (typeof button !== 'string' || !Object.hasOwn(MOUSE_MASK, button)) throw new Error('Invalid mouse button')
+  if (mouse.button && (action === 'drag' || action === 'mousedown' || mouse.button !== button)) {
+    throw new Error('Mouse button already held: ' + mouse.button)
+  }
+  for (const key of ['x', 'y', 'fromX', 'fromY', 'toX', 'toY', 'dx', 'dy']) {
+    if (step[key] !== undefined && !Number.isFinite(step[key])) throw new Error(key + ' must be a finite number')
+  }
+  const point = () => ({ x: Math.round(mouse.x), y: Math.round(mouse.y) })
+  const cursor = (label, ripple = false) => emitAiCursor(tabId, { ...point(), action, label: 'browser_act · ' + label, ripple })
+  if (action === 'drag' || action === 'mousedown') {
+    const remaining = MOUSE_ATTACH_SETTLE_MS - (Date.now() - d.attachedAt)
+    if (remaining > 0) await sleep(remaining)
+    const from = await mousePoint(tabId, step, step.fromX ?? step.x, step.fromY ?? step.y)
+    const to = action === 'drag' && await mousePoint(tabId, { action, selector: toSelector, dx: step.dx, dy: step.dy }, toX, toY, from)
+    const count = to && pointerSteps(step)
+    await moveMouse(tabId, d, mouse, from)
+    cursor(to ? '拖拽起点' : '按住鼠标', true)
+    await pressMouse(tabId, mouse, button, !to && step.keepPressed === true)
+    if (!to) return { button, ...point() }
+    const start = point()
+    await moveMouse(tabId, d, mouse, to, count, action)
+    await releaseMouse(tabId, mouse)
+    cursor('拖拽完成')
+    return { from: start, to: point(), ...point(), button }
+  }
+  const x = toX ?? step.x, y = toY ?? step.y
+  if (action === 'mousemove' || step.selector || step.role || step.text || x !== undefined || y !== undefined) {
+    const target = await mousePoint(tabId, step, x, y, mouse)
+    await moveMouse(tabId, d, mouse, target, action === 'mousemove' ? pointerSteps(step) : 1)
+  }
+  if (action === 'mouseup') {
+    await releaseMouse(tabId, mouse, button)
+    cursor('松开鼠标')
+    return { button, ...point() }
+  }
+  cursor(mouse.button ? '拖动中' : '移动鼠标')
+  return point()
 }
 
 // Serialized into the page. Only the provided selector or the element under the pointer is targeted.
@@ -915,6 +1063,7 @@ async function execRpcCommand(tabId, method, params = {}) {
   // Methods below require CDP attach (AI_BUSY)
   const d = await ensureAttached(tabId)
   d.busyCount += 1
+  let mouse
   try {
     if (method === 'screenshot') {
       await cdpSend(tabId, 'Page.enable', {}).catch(() => {})
@@ -1047,13 +1196,22 @@ async function execRpcCommand(tabId, method, params = {}) {
     }
 
     if (method === 'act') {
+      if (d.acting) throw new Error('Another browser_act is running on this tab')
+      d.acting = true
+      mouse = d.mouse ??= { x: 0, y: 0, button: null, keepPressed: false }
       const steps = Array.isArray(params.steps) ? params.steps : []
       const results = []
+      let autoReleasedMouse
       for (let i = 0; i < steps.length; i++) {
+        if (d.mouse !== mouse) throw new Error('Mouse action interrupted')
         const step = steps[i] || {}
         const action = String(step.action || '').trim()
         try {
-          if (action === 'wait') {
+          if (['drag', 'mousedown', 'mousemove', 'mouseup'].includes(action)) {
+            const start = Date.now()
+            const result = await mouseAction(tabId, d, mouse, { ...step, action })
+            results.push({ index: i, action, ok: true, ...result, ms: Date.now() - start })
+          } else if (action === 'wait') {
             if (step.ms) {
               await sleep(Math.min(30000, Math.max(0, Number(step.ms))))
               results.push({ index: i, action, ok: true })
@@ -1157,6 +1315,7 @@ async function execRpcCommand(tabId, method, params = {}) {
             const box = await evalInTab(tabId, `(() => { const el = document.querySelector(${sel}); if (!el) throw new Error('Selector not found'); const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }; })()`)
             results.push({ index: i, action, ok: true, box })
           } else if (action === 'click' || action === 'hover') {
+            if (action === 'click' && mouse.button) throw new Error('Mouse button already held: ' + mouse.button)
             let cx = Number(step.x)
             let cy = Number(step.y)
             let matchedDesc = null
@@ -1259,11 +1418,10 @@ async function execRpcCommand(tabId, method, params = {}) {
             if (action === 'click') {
               await sleep(80)
             }
-            await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'none' })
+            await moveMouse(tabId, d, mouse, { x: cx, y: cy })
             if (action === 'click') {
-              const btn = step.button || 'left'
-              await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: btn, clickCount: 1 })
-              await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: btn, clickCount: 1 })
+              await pressMouse(tabId, mouse, step.button || 'left', false)
+              await releaseMouse(tabId, mouse)
             }
             results.push({ index: i, action, ok: true, x: Math.round(cx), y: Math.round(cy), hitTest: usedLocator ? 'ok' : 'coords', ...(matchedDesc ? { matched: matchedDesc } : {}) })
           } else if (action === 'fill') {
@@ -1320,6 +1478,7 @@ async function execRpcCommand(tabId, method, params = {}) {
         } catch (err) {
           const errMsg = String(err && err.message || err)
           if (step.stopOnError === false) {
+            if (mouse.button && d.mouse === mouse) autoReleasedMouse = await releaseMouse(tabId, mouse)
             const hitTest = /obscured|intercepts/i.test(errMsg)
               ? 'obscured'
               : /not found|not visible|zero bounding|outside viewport/i.test(errMsg)
@@ -1331,8 +1490,10 @@ async function execRpcCommand(tabId, method, params = {}) {
           }
         }
       }
+      if (mouse.button && !mouse.keepPressed && d.mouse === mouse) autoReleasedMouse = await releaseMouse(tabId, mouse)
       const tab = await chrome.tabs.get(tabId).catch(() => null)
-      return { ok: true, results, url: (tab && tab.url) || '', title: (tab && tab.title) || '' }
+      return { ok: true, results, url: (tab && tab.url) || '', title: (tab && tab.title) || '',
+        ...(autoReleasedMouse ? { autoReleasedMouse } : {}) }
     }
 
     if (method === 'pick') {
@@ -1668,7 +1829,13 @@ async function execRpcCommand(tabId, method, params = {}) {
     }
 
     throw new Error(`Unknown RPC method: ${method}`)
+  } catch (err) {
+    if (mouse && mouse === d.mouse && mouse.button) {
+      await releaseMouse(tabId, mouse).catch(() => { d.mouse = null })
+    }
+    throw err
   } finally {
+    if (mouse) d.acting = false
     d.busyCount = Math.max(0, d.busyCount - 1)
     if (d.busyCount === 0 && !d.screencastActive) {
       scheduleGraceDetach(tabId)
@@ -1698,6 +1865,8 @@ async function disconnectWs({ detach = false } = {}) {
   watchedTabs.clear()
   if (detach) {
     await detachAllTabs()
+  } else {
+    await Promise.all(Array.from(debuggerState.keys(), interruptMouse))
   }
   setBadge()
 }
@@ -1784,6 +1953,7 @@ async function connectToDsh() {
           })
         } else {
           watchedTabs.delete(tabId)
+          if (debuggerState.get(tabId)?.mouse?.button) await interruptMouse(tabId)
         }
         await reconcileTabWatch(tabId, { forceFrame: isActive })
         return
@@ -1847,6 +2017,7 @@ async function applyEnabledState(nextEnabled) {
 
 chrome.tabs.onActivated.addListener(() => scheduleTabRefresh())
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading' && debuggerState.get(tabId)?.mouse?.button) interruptMouse(tabId)
   if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete' || changeInfo.mutedInfo !== undefined) {
     scheduleTabRefresh()
   }
