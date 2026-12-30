@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process'
 import { WebSocketServer } from 'ws'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createFrameStream } from './frame-stream.js'
 import { BrowserManager } from './browser-manager.js'
 import { ExternalRelayHub } from './external-relay-hub.js'
 import { RelayClient } from './relay-client.js'
@@ -458,6 +459,7 @@ export function apply(ctx, config = {}) {
         let role = 'tab'
         let sid = '__default__'
         let reqPageId = null
+        let frameAck = false
         let forceNewTab = false
         let extInstanceId = ''
         try {
@@ -465,6 +467,7 @@ export function apply(ctx, config = {}) {
           role = u.searchParams.get('role') || 'tab'
           sid = u.searchParams.get('sessionId') || '__default__'
           reqPageId = u.searchParams.get('pageId') || null
+          frameAck = u.searchParams.get('frameAck') === '1'
           forceNewTab = u.searchParams.get('newTab') === '1'
           extInstanceId = u.searchParams.get('instanceId') || ''
         } catch {}
@@ -482,9 +485,6 @@ export function apply(ctx, config = {}) {
           pageId: reqPageId,
           send(obj) {
             if (ws.readyState === 1) ws.send(JSON.stringify(obj))
-          },
-          sendBinary(buf) {
-            if (ws.readyState === 1) ws.send(buf, { binary: true })
           }
         }
 
@@ -518,6 +518,10 @@ export function apply(ctx, config = {}) {
           return
         }
 
+        const frames = createFrameStream(ws, { maxFps: manager.maxFps, ack: frameAck })
+        client.sendBinary = frames.offer
+        client.discardFrame = frames.discard
+        if (frameAck) client.send({ type: 'frame-ready' })
         const boundPageId = manager.addClient(sid, reqPageId, client, { newTab: forceNewTab })
         client.send({ type: 'state', ...manager.getState(sid, boundPageId) })
 
@@ -525,7 +529,11 @@ export function apply(ctx, config = {}) {
           let msg
           try { msg = JSON.parse(String(raw)) } catch { return }
           try {
-            if (msg.type === 'visibility') {
+            if (msg.type === 'frame-ack') {
+              if (frameAck) frames.received(msg.id)
+            } else if (msg.type === 'ping') {
+              client.send({ type: 'pong', ts: msg.ts })
+            } else if (msg.type === 'visibility') {
               manager.setClientVisible(sid, client, !!msg.visible)
               if (msg.visible) client.send({ type: 'state', ...manager.getState(sid, boundPageId) })
             } else if (msg.type === 'start') {

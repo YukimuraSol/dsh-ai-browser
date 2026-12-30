@@ -206,7 +206,6 @@ export class BrowserManager {
       cdp: null,
       screencastActive: false,
       _screencastParams: null,
-      _lastFrameAt: 0,
       lastFrame: null,
       clients: new Set(),
       sidebarOpen: false,
@@ -236,6 +235,62 @@ export class BrowserManager {
   /** 只读展示用：接管页优先，其次第一个标签页。绝不改 aiControlledPageId。 */
   _getDisplayTabState(s) {
     return this._getAiControlledTabState(s) || (s.tabStates.length > 0 ? s.tabStates[0] : null)
+  }
+
+  _discardFrame(ts) {
+    clearTimeout(ts._tailTimer)
+    ts._tailTimer = null
+    ts._burstFrames = 0
+    ts.lastFrame = null
+    for (const c of ts.clients) c.discardFrame?.()
+  }
+
+  _sendFrame(ts, client) {
+    const frame = ts.lastFrame
+    if (!client.visible || !frame) return
+    try {
+      if (client.sendBinary) client.sendBinary(frame.buf)
+      else client.send({ type: 'frame', data: frame.data, meta: frame.meta })
+    } catch {}
+  }
+
+  async _captureStill(ts) {
+    if (!ts.screencastActive || !this._hasVisibleClient(ts)) return
+    if (ts.source === 'external') {
+      // Repeating an active watch requests one capture from the extension.
+      this._syncExternalWatch(ts, true)
+      return
+    }
+    const { cdp, lastFrame, _screencastParams: params } = ts
+    if (!cdp || !params) return
+    try {
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: params.quality })
+      // A slower capture must never overwrite a newer frame or a replacement tab.
+      if (shot.data && ts.cdp === cdp && ts._screencastParams === params &&
+          ts.lastFrame === lastFrame && ts.screencastActive && this._hasVisibleClient(ts)) {
+        this._publishFrame(ts, shot.data, {
+          width: this.viewport.width, height: this.viewport.height, timestamp: Date.now() / 1000
+        })
+      }
+    } catch {}
+  }
+
+  _publishFrame(ts, data, meta) {
+    ts.lastFrame = { data, meta, buf: Buffer.from(data, 'base64') }
+    for (const c of ts.clients) this._sendFrame(ts, c)
+
+    // CDP can skip the final paint during a burst. A single capture must
+    // never schedule a series of further captures on a static page.
+    if (ts._tailTimer) {
+      ts._burstFrames++
+      ts._tailTimer.refresh()
+      return
+    }
+    ts._burstFrames = 1
+    ts._tailTimer = setTimeout(() => {
+      ts._tailTimer = null
+      if (ts._burstFrames >= 4) this._captureStill(ts)
+    }, 400).unref()
   }
 
   _hasVisibleClient(ts) {
@@ -723,7 +778,7 @@ export class BrowserManager {
     if (changed) {
       for (const s of this.sessions.values()) {
         for (const ts of s.tabStates) {
-          ts.lastFrame = null
+          this._discardFrame(ts)
           if (this._isPageAlive(ts)) {
             await this._applyPageViewportAndDpr(ts, target, dpr)
             await this._syncScreencast(ts).catch(() => {})
@@ -763,9 +818,7 @@ export class BrowserManager {
       if (s.sidebarDefaultOpen === undefined) s.sidebarDefaultOpen = true
     }
     this._scheduleSuspendCheck(s, ts)
-    if (ts.lastFrame && client.visible) {
-      try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
-    }
+    this._sendFrame(ts, client)
     if (ts.source === 'external') {
       this._refreshExternalTabState(ts)
       this._syncExternalWatch(ts)
@@ -788,12 +841,12 @@ export class BrowserManager {
     const s = this._getSession(sessionId)
     const ts = this._getTabState(s, client.pageId)
     if (!ts) return
+    const wasVisible = client.visible
     client.visible = !!visible
+    if (!visible) client.discardFrame?.()
     if (client.visible) ts.sidebarOpen = true
     this._scheduleSuspendCheck(s, ts)
-    if (client.visible && ts.lastFrame) {
-      try { client.send({ type: 'frame', data: ts.lastFrame.data, meta: ts.lastFrame.meta }) } catch {}
-    }
+    if (!wasVisible && visible) this._sendFrame(ts, client)
     if (ts.source === 'external') {
       this._refreshExternalTabState(ts)
       this._syncExternalWatch(ts)
@@ -834,7 +887,7 @@ export class BrowserManager {
     this._cleanupTabUploadTempDirs(ts)
     ts.screencastActive = false
     ts._screencastParams = null
-    ts.lastFrame = null
+    this._discardFrame(ts)
     const p = ts.page
     ts.page = null
     ts.cdp = null
@@ -1104,31 +1157,17 @@ export class BrowserManager {
     this.viewport = targetVp
     ts.cdp = await this.context.newCDPSession(p)
     await this._applyPageViewportAndDpr(ts, targetVp, this._resolveDpr())
-    ts.cdp.on('Page.screencastFrame', async (ev) => {
-      try {
-        await ts.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId })
-      } catch {}
-      const now = Date.now()
-      const minGap = Math.floor(1000 / this.maxFps)
-      if (now - ts._lastFrameAt < minGap) return
-      ts._lastFrameAt = now
-      const meta = {
+    const cdp = ts.cdp
+    cdp.on('Page.screencastFrame', (ev) => {
+      // Acknowledge Chrome independently of viewers. Even the last frame of a
+      // burst must reach the cache; each viewer controls its own output rate.
+      cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId }).catch(() => {})
+      if (ts.cdp !== cdp) return
+      this._publishFrame(ts, ev.data, {
         width: ev.metadata?.deviceWidth || this.viewport.width,
         height: ev.metadata?.deviceHeight || this.viewport.height,
-        timestamp: ev.metadata?.timestamp || now / 1000
-      }
-      const buf = Buffer.from(ev.data, 'base64')
-      ts.lastFrame = { data: ev.data, buf, meta }
-      for (const c of ts.clients) {
-        if (!c.visible) continue
-        try {
-          if (typeof c.sendBinary === 'function') {
-            c.sendBinary(buf)
-          } else {
-            c.send({ type: 'frame', data: ev.data, meta })
-          }
-        } catch {}
-      }
+        timestamp: ev.metadata?.timestamp || Date.now() / 1000
+      })
     })
 
     this.broadcastTabState(s, ts)
@@ -1169,6 +1208,11 @@ export class BrowserManager {
           everyNthFrame: 1
         })
         ts._screencastParams = params
+        // A static page may not repaint on start or resume.
+        const previous = ts.lastFrame
+        setTimeout(() => {
+          if (ts._screencastParams === params && ts.lastFrame === previous) this._captureStill(ts)
+        }, 500).unref()
       } catch {
         ts.screencastActive = false
         ts._screencastParams = null
@@ -1317,7 +1361,7 @@ export class BrowserManager {
       this._releaseExternalLock(ts.pageId, s.id)
       ts.sidebarOpen = false
       ts.screencastActive = false
-      ts.lastFrame = null
+      this._discardFrame(ts)
       const idx = s.tabStates.indexOf(ts)
       if (idx !== -1) s.tabStates.splice(idx, 1)
       if (wasControlled) {
@@ -1358,7 +1402,7 @@ export class BrowserManager {
     ts.sidebarOpen = false
     ts.screencastActive = false
     ts._screencastParams = null
-    ts.lastFrame = null
+    this._discardFrame(ts)
     const p = ts.page
     ts.page = null
     ts.cdp = null
@@ -2877,7 +2921,7 @@ export class BrowserManager {
             ts.extAvailable = false
             ts.extUnavailableReason = 'extension_disconnected'
             ts.screencastActive = false
-            ts.lastFrame = null
+            this._discardFrame(ts)
             // Keep aiControlledPageId (suspended placeholder) so it can recover or AI can call tab_close
             if (s.aiControlledPageId === ts.pageId) {
               this.contextTracker.recordEvent(s.id, {
@@ -2907,7 +2951,7 @@ export class BrowserManager {
           if (ev.width > 0 && ev.height > 0) ts.extViewport = { width: ev.width, height: ev.height }
 
           if (vis !== 'VISIBLE') {
-            ts.lastFrame = null
+            this._discardFrame(ts)
             ts.screencastActive = false
             if (this.relayHub) this.relayHub.setWatch(pageId, false)
           } else {
@@ -2959,7 +3003,7 @@ export class BrowserManager {
           ts.extAvailable = false
           ts.extUnavailableReason = 'tab_closed'
           ts.screencastActive = false
-          ts.lastFrame = null
+          this._discardFrame(ts)
           // tab_closed immediately releases AI focus & freezes idle tracker; NEVER auto-close sidebar!
           if (s.aiControlledPageId === pageId) {
             this.contextTracker.recordEvent(s.id, {
@@ -2988,7 +3032,6 @@ export class BrowserManager {
       }),
 
       hub.on('frame', (pageId, ev) => {
-        const buf = Buffer.from(ev.data, 'base64')
         for (const s of this.sessions.values()) {
           const ts = this._getTabState(s, pageId)
           if (!ts || ts.source !== 'external') continue
@@ -3003,15 +3046,7 @@ export class BrowserManager {
               this.broadcastTabState(s, ts)
             }
           }
-          ts.lastFrame = { data: ev.data, buf, meta: ev.meta }
-          if (!this._hasVisibleClient(ts)) continue
-          for (const c of ts.clients) {
-            if (!c.visible) continue
-            try {
-              if (typeof c.sendBinary === 'function') c.sendBinary(buf)
-              else c.send({ type: 'frame', data: ev.data, meta: ev.meta })
-            } catch {}
-          }
+          this._publishFrame(ts, ev.data, ev.meta)
         }
       }),
 
@@ -3068,13 +3103,13 @@ export class BrowserManager {
     }
   }
 
-  _syncExternalWatch(ts) {
+  _syncExternalWatch(ts, refresh = false) {
     if (!ts || ts.source !== 'external' || !this.relayHub) return
     const live = this.relayHub.getTab(ts.pageId)
     const conn = !!(ts.extInstanceId && this.relayHub.isInstanceConnected(ts.extInstanceId))
     // Streaming unique condition: connected && sidebar watching && B(T) === VISIBLE
     const want = !!(conn && live && live.visibility === 'VISIBLE' && this._hasVisibleClient(ts))
-    if (want !== ts.screencastActive || (want && !ts.lastFrame)) {
+    if (want !== ts.screencastActive || (want && (refresh || !ts.lastFrame))) {
       ts.screencastActive = want
       this.relayHub.setWatch(ts.pageId, want, {
         quality: this.screencastQuality,

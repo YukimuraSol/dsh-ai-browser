@@ -225,13 +225,31 @@ async function run() {
   assert.equal(actRes.ok, true)
   console.log('[PASS] 4. Global single-write lock, viewport guard, and RPC snapshot/act')
 
+  // A real tab may go quiet before the final screencast frame. Reuse the
+  // relay's forceFrame on watch, once per burst, without starting a poll.
+  const pushFrame = () => ext.send({ type: 'frame', instanceId: instId, tabId: 101, data: 'AA==' })
+  const watchCount = () => ext.watchEvents.filter(w => w.tabId === 101 && w.active).length
+  const beforeBurst = watchCount()
+  for (let i = 0; i < 6; i++) pushFrame()
+  assert.ok(await waitFor(() => watchCount() === beforeBurst + 1))
+  pushFrame()
+  await sleep(550)
+  assert.equal(watchCount(), beforeBurst + 1, 'a single capture must not trigger a refresh loop')
+  for (let i = 0; i < 6; i++) pushFrame()
+  manager.setClientVisible('sessA', fakeClientA, false)
+  await sleep(550)
+  assert.equal(watchCount(), beforeBurst + 1, 'hidden clients must not cause a capture')
+  manager.setClientVisible('sessA', fakeClientA, true)
+  assert.ok(await waitFor(() => watchCount() === beforeBurst + 2))
+  console.log('[PASS] 4b. External burst tail refresh and visibility guard')
+
   // 5. Running-mode BG_TAB debounce cancel on quick return vs fire on sustained BG_TAB + tool-error dedup
   manager.setAgentRunning('sessA', true)
   notices.length = 0
 
   // 5a: Quick return (<120ms debounce) -> ZERO notices
   ext.send({ type: 'tab_visibility', instanceId: instId, tabId: 101, visibility: 'BG_TAB', url: 'https://example.com/app', title: 'Mock App' })
-  assert.ok(await waitFor(() => ext.watchEvents.some((w) => w.tabId === 101 && w.active === false)))
+  assert.ok(await waitFor(() => ext.watchEvents.at(-1)?.tabId === 101 && ext.watchEvents.at(-1).active === false))
   // Must NEVER auto-call activate_tab
   assert.equal(ext.rpcCalls.filter((r) => r.method === 'activate_tab').length, 0, 'must never auto-steal foreground focus')
   // Sidebar must remain open with unavailable placeholder

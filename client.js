@@ -548,8 +548,7 @@ window.__ModuleLoader__.load({
       var resizeTimerRef = useRef(0);
       var visibleRef = useRef(visible);
       visibleRef.current = visible;
-      var pendingFrameRef = useRef(null);
-      var rafScheduledRef = useRef(false);
+      var frameEpoch = useRef(0);
       var cursorTimerRef = useRef(0);
       var autoStartedRef = useRef(false);
       var upgradedRef = useRef(false);
@@ -644,12 +643,40 @@ window.__ModuleLoader__.load({
           var ws = new WebSocket(buildWsUrl({
             sessionId: sessionId,
             pageId: pageIdRef.current || undefined,
+            frameAck: '1',
             newTab: pageIdRef.current ? undefined : '1'
           }));
           ws.binaryType = 'arraybuffer';
           wsRef.current = ws;
-
+          var received = 0;
+          var heartbeat, pongTimeout;
+          function current() { return !disposed && wsRef.current === ws; }
+          function resetTimers() {
+            clearInterval(heartbeat);
+            clearTimeout(pongTimeout);
+          }
+          async function drawFrame(data, id) {
+            var epoch = ++frameEpoch.current;
+            var bmp;
+            try {
+              if (!visibleRef.current) return;
+              bmp = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
+              var c = canvasRef.current;
+              if (!current() || !c || !visibleRef.current || epoch !== frameEpoch.current) return;
+              if (c.width !== bmp.width || c.height !== bmp.height) {
+                c.width = bmp.width;
+                c.height = bmp.height;
+              }
+              c.getContext('2d').drawImage(bmp, 0, 0);
+            } catch (e) {
+              // A failed decode must not block the next frame.
+            } finally {
+              if (bmp) bmp.close();
+              if (id && current() && ws.readyState === 1) ws.send(JSON.stringify({ type: 'frame-ack', id: id }));
+            }
+          }
           ws.onopen = function () {
+            if (!current()) return;
             retryMs = 800;
             setSt(function (prev) {
               var next = Object.assign({}, prev, { connected: true, error: '' });
@@ -660,34 +687,28 @@ window.__ModuleLoader__.load({
           };
 
           ws.onmessage = function (ev) {
+            if (!current()) return;
             if (ev.data instanceof ArrayBuffer) {
-              pendingFrameRef.current = ev.data;
-              if (rafScheduledRef.current) return;
-              rafScheduledRef.current = true;
-              requestAnimationFrame(function () {
-                rafScheduledRef.current = false;
-                var latestBuf = pendingFrameRef.current;
-                pendingFrameRef.current = null;
-                if (!latestBuf || !canvasRef.current) return;
-                var blob = new Blob([latestBuf], { type: 'image/jpeg' });
-                if (typeof createImageBitmap === 'function') {
-                  createImageBitmap(blob).then(function (bmp) {
-                    var c = canvasRef.current;
-                    if (!c) { bmp.close(); return; }
-                    var bw = bmp.width || 1280;
-                    var bh = bmp.height || 800;
-                    if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
-                    var ctx2d = c.getContext('2d');
-                    if (ctx2d) ctx2d.drawImage(bmp, 0, 0, bw, bh);
-                    bmp.close();
-                  }).catch(function () {});
-                }
-              });
+              drawFrame(ev.data, ++received);
               return;
             }
             var msg;
             try { msg = JSON.parse(ev.data); } catch (e) { return; }
-            if (msg.type === 'state') {
+            if (msg.type === 'frame-ready') {
+              heartbeat = setInterval(function () {
+                if (!current() || ws.readyState !== 1 || pongTimeout || document.hidden) return;
+                ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+                pongTimeout = setTimeout(function () {
+                  if (!current() || document.hidden) { pongTimeout = null; return; }
+                  // A dead proxy may never finish the close handshake.
+                  ws.close();
+                  disconnected();
+                }, 10000);
+              }, 10000);
+            } else if (msg.type === 'pong') {
+              clearTimeout(pongTimeout);
+              pongTimeout = null;
+            } else if (msg.type === 'state') {
               if (msg.pageId && !pageIdRef.current) {
                 pageIdRef.current = String(msg.pageId);
                 if (!props.isResource && typeof props.onUpgradeToResource === 'function') {
@@ -723,7 +744,7 @@ window.__ModuleLoader__.load({
               stateRef.current = nextSt;
               setSt(nextSt);
               if (isExtMsg && !nextSt.available) {
-                pendingFrameRef.current = null;
+                frameEpoch.current++;
                 if (canvasRef.current) {
                   try {
                     var cClr = canvasRef.current;
@@ -786,19 +807,7 @@ window.__ModuleLoader__.load({
               var bin = atob(msg.data);
               var arr = new Uint8Array(bin.length);
               for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-              var blob2 = new Blob([arr], { type: 'image/jpeg' });
-              if (typeof createImageBitmap === 'function') {
-                createImageBitmap(blob2).then(function (bmp) {
-                  var c = canvasRef.current;
-                  if (!c) { bmp.close(); return; }
-                  var bw = bmp.width || (stateRef.current.viewport && stateRef.current.viewport.width) || 1280;
-                  var bh = bmp.height || (stateRef.current.viewport && stateRef.current.viewport.height) || 800;
-                  if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
-                  var ctx2d = c.getContext('2d');
-                  if (ctx2d) ctx2d.drawImage(bmp, 0, 0, bw, bh);
-                  bmp.close();
-                }).catch(function () {});
-              }
+              drawFrame(arr, 0);
             } else if (msg.type === 'filechooser' && msg.requestId) {
               var nextReq = {
                 requestId: String(msg.requestId),
@@ -853,7 +862,13 @@ window.__ModuleLoader__.load({
             }
           };
 
-          ws.onclose = function () {
+          ws.onclose = disconnected;
+          ws.clearFrameTimers = resetTimers;
+          function disconnected() {
+            resetTimers();
+            if (!current()) return;
+            wsRef.current = null;
+            frameEpoch.current++;
             dprSyncedRef.current = 0;
             setFileChooser(null);
             setSt(function (prev) { return Object.assign({}, prev, { connected: false }); });
@@ -867,9 +882,11 @@ window.__ModuleLoader__.load({
         connect();
         return function () {
           disposed = true;
+          frameEpoch.current++;
           clearTimeout(retryTimer);
           if (wsRef.current) {
             try {
+              wsRef.current.clearFrameTimers();
               var unloading = typeof props.isPageUnloading === 'function' && props.isPageUnloading();
               if (!unloading && !upgradedRef.current && wsRef.current.readyState === 1) {
                 wsRef.current.send(JSON.stringify({ type: 'close' }));
@@ -885,6 +902,7 @@ window.__ModuleLoader__.load({
       useEffect(function () {
         send({ type: 'visibility', visible: visible });
         if (!visible) {
+          frameEpoch.current++;
           autoStartedRef.current = false;
           if (pickModeRef.current) {
             setPickMode(false);
